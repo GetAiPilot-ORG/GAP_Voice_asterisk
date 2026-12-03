@@ -26,11 +26,11 @@ class VoiceConfig(BaseSettings):
     )
 
     # TTS chunking & playback
-    TTS_PREBUFFER_MS: int = 200            # Prebuffer before starting audio playback (200ms)
-    TTS_CHUNK_FIRST_WORD_MIN: int = 4      # Min words before fast first chunk release on pause punc
-    TTS_CHUNK_FIRST_WORD_MAX: int = 6      # Max words before fast first chunk release without punc
-    TTS_CHUNK_WORD_MIN: int = 8            # Min words before subsequent chunk release on pause punc
-    TTS_CHUNK_TIMEOUT_MS: int = 300        # Max wait before releasing first chunk if >= 3 words
+    TTS_PREBUFFER_MS: int = 240            # Prebuffer before starting audio playback (240ms)
+    TTS_CHUNK_FIRST_WORD_MIN: int = 5      # Min words before fast first chunk release on pause punc
+    TTS_CHUNK_FIRST_WORD_MAX: int = 12     # Max words before first chunk release without punc
+    TTS_CHUNK_WORD_MIN: int = 10           # Min words before subsequent chunk release on pause punc
+    TTS_CHUNK_TIMEOUT_MS: int = 800        # Max wait before releasing first chunk if >= 3 words
 
     model_config = {
         "env_prefix": "",

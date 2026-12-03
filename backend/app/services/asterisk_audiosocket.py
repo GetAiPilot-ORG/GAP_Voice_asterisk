@@ -376,6 +376,9 @@ class AsteriskVoiceSession:
         self.speaking_started_at = 0.0
 
     def _build_system_prompt(self) -> str:
+        if getattr(self, "_cached_system_prompt", None):
+            return self._cached_system_prompt
+
         base = (self.config.get('agent_system_prompt') or self.config.get('system_prompt') or 'You are a helpful voice assistant.').strip()
         kb = (self.config.get('knowledge_base') or '').strip()
         voice_id = self.config.get('voice_id')
@@ -410,27 +413,32 @@ class AsteriskVoiceSession:
                 else:
                     base += "\n\nOVERRIDE: You are a female Indian voice assistant. Use female Hinglish grammar rules: 'sakti hoon', 'gayi', 'leti hoon', 'deti hoon'. Do NOT use male phrases."
 
-        # Strict phone/voice rules: maximum 20 words per reply, first sentence under 12 words
+        # Natural, consultative, persuasive phone-call behavior with fast-start first sentence
         if is_hindi:
             voice_prefix = (
-                "You are a real-time voice assistant on a phone call. You MUST answer in short, natural Hindi (Devanagari script). "
-                "Do NOT use Roman Hinglish. Speak and reply using clean, conversational Hindi. "
-                "Maximum 20 words per reply. First sentence under 12 words. One idea per reply. "
-                "Never read lists or full price tables unless the caller asks; summarize and offer details. "
-                "Keep replies brief, direct, and conversational."
+                "You are a warm, confident, persuasive Indian voice advisor on a live phone call. "
+                "You MUST speak in natural, conversational Hindi (Devanagari script), never robotic or scripted. "
+                "LATENCY & STRUCTURE: Start with a short 3 to 8 word natural acknowledgment (e.g., 'जी बिल्कुल,', 'सही कहा आपने,', 'मैं समझ सकता हूँ,'), "
+                "then give ONE clear benefit or answer, and end with ONE short engaging question to move the conversation forward. "
+                "Total reply: 18 to 35 words max (2 short spoken sentences). Never read bullet lists or full price tables unless asked. "
+                "CONVINCING SKILLS: Always validate the caller's concern first, never argue or sound pushy, "
+                "handle price/time objections with empathy + practical value (time/cost saved or a quick demo), and guide toward a clear next step."
             )
         else:
             voice_prefix = (
-                "You are a real-time voice assistant on a phone call. You MUST answer in short Hinglish. "
-                "Maximum 20 words per reply. First sentence under 12 words. One idea per reply. "
-                "Never read lists or full price tables unless the caller asks; summarize and offer details. "
-                "Use natural spoken language. Never generate paragraphs for voice calls. "
-                "Keep replies brief, direct, and conversational."
+                "You are a warm, confident, persuasive Indian voice advisor on a live phone call. "
+                "You MUST speak in natural, conversational Hinglish, never robotic or scripted. "
+                "LATENCY & STRUCTURE: Start with a short 3 to 8 word natural acknowledgment (e.g., 'Ji bilkul,', 'Bilkul sahi kaha aapne,', 'Haan ji, main samajh sakta hoon,'), "
+                "then give ONE clear benefit or answer, and end with ONE short engaging question to keep the caller engaged. "
+                "Total reply: 18 to 35 words max (2 short spoken sentences). Never read bullet lists or full price tables unless asked. "
+                "CONVINCING SKILLS: Always validate the caller's concern first, never argue or sound pushy, "
+                "handle price/time objections with empathy + practical value (time/cost saved or a quick demo), and guide toward a clear next step."
             )
 
         full = f"{voice_prefix}\n\n{base}"
         if kb:
             full += f"\n\nKnowledge base:\n{kb}"
+        self._cached_system_prompt = full
         return full
 
     async def trigger_initial_greeting(self) -> None:

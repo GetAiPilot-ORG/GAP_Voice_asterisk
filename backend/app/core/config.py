@@ -45,11 +45,27 @@ class Settings(BaseSettings):
     # Asterisk AudioSocket
     asterisk_audiosocket_enabled: bool = True
     asterisk_audiosocket_host: str = "127.0.0.1"
-    asterisk_audiosocket_port: int = 9092
-    asterisk_webhook_secret: Optional[str] = None
+    asterisk_audiosocket_port: int = 9095
+    asterisk_webhook_secret: Optional[str] = "your_shared_secret"
     api_host: str = "0.0.0.0"
-    api_port: int = 8000
-    api_workers: int = 4
+    api_port: int = 8010
+    api_workers: int = 1
+    
+    # Asterisk Outbound Originate & AMI Configuration
+    outbound_originate_mode: str = "ami"  # Options: "ami" | "callfile" | "cli_local"
+    asterisk_ami_host: str = "127.0.0.1"
+    asterisk_ami_port: int = 5038
+    asterisk_ami_user: str = "voicepilot"
+    asterisk_ami_secret: str = "vp_ami_secret_production_2026"
+    asterisk_spool_outgoing_dir: str = "/var/spool/asterisk/outgoing"
+    asterisk_default_carrier_domain: str = "cpbx.24ithub.com"
+    asterisk_mode: str = "local"
+    asterisk_vps_url: Optional[str] = None
+    asterisk_ssh_host: str = "72.60.202.148"
+    asterisk_ssh_user: str = "root"
+    asterisk_ssh_key_path: Optional[str] = None
+    use_ssh_for_asterisk: bool = False
+    asterisk_test_beep_on_connect: bool = False
     
     # App
     environment: str = "development"
@@ -68,7 +84,7 @@ class Settings(BaseSettings):
     PUNCTUATION_RESTORE: bool = False
     FIRST_CHUNK_TIMEOUT_MS: int = 0
     NEXT_CHUNK_TIMEOUT_MS: int = 1200
-    DISABLE_STREAMING_TTS: bool = True
+    DISABLE_STREAMING_TTS: bool = False  # Set to True for full-response fallback
     TTS_PREBUFFER_MS: int = 1500
     MIN_AUDIO_CHUNKS_BEFORE_PLAYBACK: int = 2
 

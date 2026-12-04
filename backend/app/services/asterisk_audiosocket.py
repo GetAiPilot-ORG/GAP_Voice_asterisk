@@ -9,6 +9,7 @@ import asyncio
 import json
 import logging
 import re
+import struct
 import time
 from datetime import datetime, timezone
 from typing import Optional, Dict, Any, List, AsyncGenerator
@@ -939,7 +940,7 @@ class AsteriskVoiceSession:
             """DB write - runs in a thread, records start time at pipeline trigger and turn latency metrics."""
             try:
                 db = get_supabase_client()
-                payload = {
+                base_payload = {
                     'call_id': self.call_uuid,
                     'role': 'assistant',
                     'content': response_text,
@@ -947,6 +948,10 @@ class AsteriskVoiceSession:
                     'started_at': started_at_iso,
                     'model_used': model_name
                 }
+                if total_playback_ms is not None:
+                    base_payload['duration_ms'] = total_playback_ms
+
+                payload = dict(base_payload)
                 if llm_first_token_ms is not None:
                     payload['llm_first_token_ms'] = llm_first_token_ms
                 if tts_first_byte_ms is not None:
@@ -956,7 +961,15 @@ class AsteriskVoiceSession:
                 if total_playback_ms is not None:
                     payload['total_playback_ms'] = total_playback_ms
 
-                db.table('call_messages').insert(payload).execute()
+                try:
+                    db.table('call_messages').insert(payload).execute()
+                except Exception as col_err:
+                    # Fallback when optional turn-latency columns are not present in call_messages schema
+                    if payload != base_payload:
+                        logger.debug(f'[Pipeline] Retrying assistant message insert without optional latency columns: {col_err}')
+                        db.table('call_messages').insert(base_payload).execute()
+                    else:
+                        raise
             except Exception as db_err:
                 logger.error(f'[Pipeline] Failed to persist assistant message: {db_err}')
 
@@ -1165,10 +1178,10 @@ class AsteriskVoiceSession:
                         if num_words >= voice_cfg.TTS_CHUNK_FIRST_WORD_MAX and not is_protected_word(last_word):
                             return True
                     else:
-                        # Subsequent chunks: release at pause punctuation after >= 8 words, or 16 words max
+                        # Subsequent chunks: release at pause punctuation after >= TTS_CHUNK_WORD_MIN words, or 18 words max
                         if ends_with_pause_punc(last_word) and num_words >= voice_cfg.TTS_CHUNK_WORD_MIN and not is_protected_word(last_word):
                             return True
-                        if num_words >= (voice_cfg.TTS_CHUNK_WORD_MIN * 2) and not is_protected_word(last_word):
+                        if num_words >= 18 and not is_protected_word(last_word):
                             return True
 
                     return False
@@ -1305,11 +1318,20 @@ class AsteriskVoiceSession:
                                 continue
 
                             try:
+                                pcm_remainder = b""
                                 async for pcm_chunk in self._stream_tts_pcm_8k(clean_text, idx):
                                     if self.generation_id != current_gen or self.barge_in_event.is_set():
                                         logger.info(f"[Pipeline] Aborting TTS stream chunk #{idx} due to gen mismatch or barge-in")
                                         break
-                                    playback_buffer.extend(pcm_chunk)
+                                    if pcm_remainder:
+                                        pcm_chunk = pcm_remainder + pcm_chunk
+                                        pcm_remainder = b""
+                                    # Keep 16-bit PCM (2-byte) sample alignment to prevent byte-shift crackling
+                                    if len(pcm_chunk) % 2 != 0:
+                                        pcm_remainder = pcm_chunk[-1:]
+                                        pcm_chunk = pcm_chunk[:-1]
+                                    if pcm_chunk:
+                                        playback_buffer.extend(pcm_chunk)
                                 sentences_tts_finished += 1
                             except Exception as tts_err:
                                 logger.error(f"[Pipeline] TTS error on sentence #{idx} ('{clean_text[:30]}'): {tts_err}")
@@ -1338,12 +1360,25 @@ class AsteriskVoiceSession:
                     frame_count = 0
                     was_in_underflow = False
                     first_frame_logged = False
+                    last_sample = 0
 
                     while not self.barge_in_event.is_set() and self.generation_id == current_gen:
                         buffered_available = len(playback_buffer) - playback_offset
 
                         if buffered_available < 320:
                             if tts_done.is_set():
+                                if buffered_available > 0:
+                                    # Pad and play the final partial frame cleanly instead of truncating
+                                    tail = bytes(playback_buffer[playback_offset:])
+                                    playback_offset = len(playback_buffer)
+                                    if len(tail) % 2 != 0:
+                                        tail = tail[:-1]
+                                    chunk = tail + b'\x00' * (320 - len(tail))
+                                    if not self.writer.is_closing():
+                                        packet = bytes([0x10]) + len(chunk).to_bytes(2, "big") + chunk
+                                        async with self._writer_lock:
+                                            self.writer.write(packet)
+                                            await self.writer.drain()
                                 logger.info(f"[Pipeline] Playback complete for call {self.call_uuid}")
                                 break
 
@@ -1353,7 +1388,16 @@ class AsteriskVoiceSession:
 
                             # Comfort silence (up to 20 frames = 400ms max per turn)
                             if total_silence_injected <= 20:
-                                chunk = b'\x00' * 320
+                                if consecutive_underflows == 1 and last_sample != 0:
+                                    # Smoothly ramp down from last_sample to 0 over 40 samples (5ms) to prevent click/khad-khad
+                                    ramp_samples = [
+                                        int(last_sample * (1.0 - (i / 40.0))) if i < 40 else 0
+                                        for i in range(160)
+                                    ]
+                                    chunk = struct.pack("<160h", *ramp_samples)
+                                    last_sample = 0
+                                else:
+                                    chunk = b'\x00' * 320
                             else:
                                 # Hard cap reached: wait for buffer to replenish
                                 await asyncio.sleep(0.01)
@@ -1364,10 +1408,11 @@ class AsteriskVoiceSession:
                             chunk = bytes(playback_buffer[playback_offset:playback_offset+320])
                             playback_offset += 320
 
-                            # Apply fade-in if resuming from silence to eliminate clicks
+                            # Apply 5ms fade-in if resuming from silence to eliminate clicks
                             if was_in_underflow:
-                                chunk = apply_pcm_fade_in(chunk, fade_samples=16)
+                                chunk = apply_pcm_fade_in(chunk, fade_samples=40)
                                 was_in_underflow = False
+                            last_sample = struct.unpack_from("<h", chunk, 318)[0]
 
                         if self._state != 'speaking':
                             self.set_state('speaking')
@@ -1405,8 +1450,8 @@ class AsteriskVoiceSession:
                         next_deadline += 0.020
                         now = time.monotonic()
                         behind = now - next_deadline
-                        if behind > 0.100:
-                            # More than 100ms behind deadline: resync clock
+                        if behind > 0.025:
+                            # More than ~1 frame behind deadline: resync clock to avoid burst-dumping frames
                             next_deadline = now
                         elif behind < 0:
                             await asyncio.sleep(-behind)

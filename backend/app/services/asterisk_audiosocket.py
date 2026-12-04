@@ -940,7 +940,7 @@ class AsteriskVoiceSession:
             """DB write - runs in a thread, records start time at pipeline trigger and turn latency metrics."""
             try:
                 db = get_supabase_client()
-                payload = {
+                base_payload = {
                     'call_id': self.call_uuid,
                     'role': 'assistant',
                     'content': response_text,
@@ -948,6 +948,10 @@ class AsteriskVoiceSession:
                     'started_at': started_at_iso,
                     'model_used': model_name
                 }
+                if total_playback_ms is not None:
+                    base_payload['duration_ms'] = total_playback_ms
+
+                payload = dict(base_payload)
                 if llm_first_token_ms is not None:
                     payload['llm_first_token_ms'] = llm_first_token_ms
                 if tts_first_byte_ms is not None:
@@ -957,7 +961,15 @@ class AsteriskVoiceSession:
                 if total_playback_ms is not None:
                     payload['total_playback_ms'] = total_playback_ms
 
-                db.table('call_messages').insert(payload).execute()
+                try:
+                    db.table('call_messages').insert(payload).execute()
+                except Exception as col_err:
+                    # Fallback when optional turn-latency columns are not present in call_messages schema
+                    if payload != base_payload:
+                        logger.debug(f'[Pipeline] Retrying assistant message insert without optional latency columns: {col_err}')
+                        db.table('call_messages').insert(base_payload).execute()
+                    else:
+                        raise
             except Exception as db_err:
                 logger.error(f'[Pipeline] Failed to persist assistant message: {db_err}')
 

@@ -474,3 +474,41 @@ async def test_sarvam_ws_mid_sentence_failure_does_not_repeat_via_rest():
 
     assert len(received) == 1
     session._synthesize_sarvam_rest_pcm_8k.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_tts_first_byte_recorded_only_for_first_chunk():
+    """
+    Verifies tts_first_byte_time and t_tts_first_byte_mono are set on chunk 0
+    and NOT overwritten by subsequent chunks in the same turn.
+    """
+    session = AsteriskVoiceSession(
+        reader=MagicMock(),
+        writer=MagicMock(),
+        call_uuid="uuid-first-byte",
+        context={"workspace_id": "ws-1", "agent_id": "agent-1", "agent_config": {"tts_provider": "sarvam", "voice_id": "shreya"}},
+    )
+    session.tts_first_byte_time = 0.0
+    session.t_tts_first_byte_mono = 0.0
+
+    fake_ws = MagicMock()
+    async def _speak(_text):
+        yield b"\x01\x00" * 160
+    fake_ws.speak = _speak
+
+    async def _fake_get_conn(_provider):
+        return fake_ws
+
+    session._get_tts_conn = _fake_get_conn
+
+    async for _ in session._stream_tts_pcm_8k("First chunk.", 0):
+        pass
+    first_wall = session.tts_first_byte_time
+    first_mono = session.t_tts_first_byte_mono
+    assert first_wall > 0 and first_mono > 0
+
+    await asyncio.sleep(0.02)
+    async for _ in session._stream_tts_pcm_8k("Second chunk.", 1):
+        pass
+    assert session.tts_first_byte_time == first_wall
+    assert session.t_tts_first_byte_mono == first_mono

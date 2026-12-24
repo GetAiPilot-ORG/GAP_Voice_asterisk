@@ -767,8 +767,10 @@ class AsteriskVoiceSession:
                 if not first_byte_yielded:
                     first_byte_yielded = True
                     ttfb_ms = int((time.time() - start_t) * 1000)
-                    self.tts_first_byte_time = time.time()
-                    self.t_tts_first_byte_mono = time.monotonic()
+                    if not self.tts_first_byte_time:
+                        self.tts_first_byte_time = time.time()
+                    if not self.t_tts_first_byte_mono:
+                        self.t_tts_first_byte_mono = time.monotonic()
                     logger.info(f'[TTS Stream] Chunk #{idx} TTFB (first byte): {ttfb_ms}ms')
 
                 bytes_yielded += len(chunk)
@@ -788,8 +790,10 @@ class AsteriskVoiceSession:
                         if not first_byte_yielded:
                             first_byte_yielded = True
                             ttfb_ms = int((time.time() - start_t) * 1000)
-                            self.tts_first_byte_time = time.time()
-                            self.t_tts_first_byte_mono = time.monotonic()
+                            if not self.tts_first_byte_time:
+                                self.tts_first_byte_time = time.time()
+                            if not self.t_tts_first_byte_mono:
+                                self.t_tts_first_byte_mono = time.monotonic()
                             logger.info(f'[TTS Stream] Chunk #{idx} Sarvam REST fallback TTFB: {ttfb_ms}ms')
                         bytes_yielded += len(rest_pcm)
                         yield rest_pcm

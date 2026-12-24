@@ -265,6 +265,8 @@ class AsteriskVoiceSession:
         self.t_commit_mono = 0.0
         self.t_tts_first_byte_mono = 0.0
         self.t_first_frame_mono = 0.0
+        self.tts_first_byte_time = 0.0
+        self.first_audio_frame_time = 0.0
         self.last_commit_path = "unknown"
         self.llm_service = LLMService(openai_key=settings.openai_api_key)
         # Serialises all writer.write()+drain() calls across pipeline tasks.

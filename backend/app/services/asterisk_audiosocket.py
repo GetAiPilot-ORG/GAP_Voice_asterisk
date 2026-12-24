@@ -725,6 +725,7 @@ class AsteriskVoiceSession:
                 output_audio_codec='pcm_8k',
                 pace=speed,
                 allow_deepgram_fallback=False,
+                timeout_s=5.0,
             )
         finally:
             await rest_svc.close()

@@ -65,6 +65,7 @@ class SarvamTTSService:
         output_audio_codec: str = "mp3",
         pace: float = 1.0,
         allow_deepgram_fallback: bool = True,
+        timeout_s: float = 30.0,
     ) -> bytes:
         """
         Synthesize text to speech using Sarvam REST API.
@@ -111,6 +112,7 @@ class SarvamTTSService:
                         output_audio_codec=output_audio_codec,
                         pace=pace,
                         allow_deepgram_fallback=allow_deepgram_fallback,
+                        timeout_s=timeout_s,
                     )
                     audio_segments.append(segment)
             return b"".join(audio_segments)
@@ -150,7 +152,7 @@ class SarvamTTSService:
         start_time = time.time()
         try:
             session = await self._get_session()
-            timeout = aiohttp.ClientTimeout(total=30)
+            timeout = aiohttp.ClientTimeout(total=timeout_s)
             async with session.post(SARVAM_REST_URL, json=payload, headers=headers, timeout=timeout) as resp:
                 if resp.status != 200:
                     error_text = await resp.text()

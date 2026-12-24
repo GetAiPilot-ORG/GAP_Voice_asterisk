@@ -312,3 +312,52 @@ async def test_e164_phone_sanitization_safety():
         )
         assert res_bad.allowed is False
         assert res_bad.reason_code == "invalid_number"
+
+
+@pytest.mark.asyncio
+async def test_sarvam_ws_failure_falls_back_to_sarvam_rest_not_deepgram():
+    """
+    Verifies that when Sarvam WS fails, _stream_tts_pcm_8k retries via Sarvam REST
+    with the same voice and never switches to Deepgram English.
+    """
+    from unittest.mock import AsyncMock
+
+    reader = MagicMock()
+    writer = MagicMock()
+    session = AsteriskVoiceSession(
+        reader=reader,
+        writer=writer,
+        call_uuid="uuid-sarvam-rest",
+        context={
+            "workspace_id": "ws-1",
+            "agent_id": "agent-1",
+            "agent_config": {
+                "tts_provider": "sarvam",
+                "voice_id": "shreya",
+                "language": "hi-IN",
+                "voice_speed": 1.02,
+            },
+        },
+    )
+
+    failing_ws = MagicMock()
+    async def _fail_speak(_text):
+        if False:
+            yield b""
+        raise RuntimeError("Sarvam WS down")
+    failing_ws.speak = _fail_speak
+
+    async def _fake_get_conn(provider):
+        if provider == "deepgram":
+            raise AssertionError("Must not fall back to Deepgram English voice")
+        return failing_ws
+
+    session._get_tts_conn = _fake_get_conn
+    session._synthesize_sarvam_rest_pcm_8k = AsyncMock(return_value=b"\x01\x00" * 160)
+
+    chunks = []
+    async for ch in session._stream_tts_pcm_8k("Namaste ji", 0):
+        chunks.append(ch)
+
+    assert b"".join(chunks) == b"\x01\x00" * 160
+    session._synthesize_sarvam_rest_pcm_8k.assert_awaited_once()

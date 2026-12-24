@@ -63,7 +63,8 @@ class SarvamTTSService:
         speaker: str = "shubh",
         language: str = "hi-IN",
         output_audio_codec: str = "mp3",
-        pace: float = 1.0
+        pace: float = 1.0,
+        allow_deepgram_fallback: bool = True,
     ) -> bytes:
         """
         Synthesize text to speech using Sarvam REST API.
@@ -108,12 +109,15 @@ class SarvamTTSService:
                         speaker=speaker,
                         language=language,
                         output_audio_codec=output_audio_codec,
-                        pace=pace
+                        pace=pace,
+                        allow_deepgram_fallback=allow_deepgram_fallback,
                     )
                     audio_segments.append(segment)
             return b"".join(audio_segments)
 
         if not self.api_key or self.api_key == "your_sarvam_api_key":
+            if not allow_deepgram_fallback:
+                raise RuntimeError("Sarvam API key is not configured")
             logger.warning("Sarvam API key is not configured. Falling back to Deepgram.")
             return await self._fallback_synthesize(text)
 
@@ -191,7 +195,10 @@ class SarvamTTSService:
             from app.services.provider_health_service import log_provider_health_event
             status = "429_rate_limited" if "429" in str(exc) else "failure"
             asyncio.create_task(asyncio.to_thread(log_provider_health_event, "sarvam", "tts", status, latency_ms=latency, error_code="API_ERROR", error_message=str(exc)))
-            logger.error("Sarvam TTS synthesis failed: %s. Falling back to Deepgram.", exc)
+            logger.error("Sarvam TTS synthesis failed: %s.", exc)
+            if not allow_deepgram_fallback:
+                raise
+            logger.warning("Falling back to Deepgram TTS.")
             return await self._fallback_synthesize(text)
 
     async def stream_text_to_speech(

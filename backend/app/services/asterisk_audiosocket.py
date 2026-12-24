@@ -30,7 +30,7 @@ from app.services.stt_service import (
     EVT_ERROR
 )
 from app.services.tts_service import WarmTTSConnection
-from app.services.sarvam_tts import WarmSarvamConnection
+from app.services.sarvam_tts import WarmSarvamConnection, SarvamTTSService
 from app.services.tts_router import route_tts
 from app.utils.tts_sanitizer import sanitize_text_for_tts
 from app.utils.audio_telephony import (
@@ -693,6 +693,25 @@ class AsteriskVoiceSession:
                 await self.tts_conn.connect()
             return self.tts_conn
 
+    async def _synthesize_sarvam_rest_pcm_8k(self, text: str) -> bytes:
+        """Synthesize 8kHz PCM via Sarvam REST using the session's configured Sarvam voice and pace."""
+        from app.api.v1.voice_ws import _map_sarvam_speaker
+        speaker = _map_sarvam_speaker(self.config.get('voice_id'), self.config.get('voice_gender'))
+        speed = float(self.config.get('voice_speed') or 0.95)
+        speed = max(0.5, min(2.0, speed))
+        rest_svc = SarvamTTSService(api_key=settings.sarvam_api_key or '')
+        try:
+            return await rest_svc.convert_text_to_speech(
+                text=text,
+                speaker=speaker,
+                language=self.config.get('language') or 'hi-IN',
+                output_audio_codec='pcm_8k',
+                pace=speed,
+                allow_deepgram_fallback=False,
+            )
+        finally:
+            await rest_svc.close()
+
     async def _stream_tts_pcm_8k(self, text: str, idx: int) -> AsyncGenerator[bytes, None]:
         """
         Yields raw 8kHz 16-bit mono PCM chunks as they arrive from the TTS provider.
@@ -736,28 +755,24 @@ class AsteriskVoiceSession:
                 bytes_yielded += len(chunk)
                 yield chunk
         except Exception as e:
-            logger.warning(f'[TTS Stream] Provider {routed_provider} failed ({e}), attempting fallback to Deepgram')
-            if routed_provider != 'deepgram':
+            if routed_provider == 'sarvam':
+                logger.warning(f'[TTS Stream] Sarvam WS failed ({e}), retrying via Sarvam REST with same voice')
                 try:
-                    dg_conn = await self._get_tts_conn('deepgram')
-                    async for chunk in dg_conn.speak(text):
-                        if not chunk:
-                            continue
-                        if chunk.startswith(b'RIFF') and b'WAVE' in chunk[:16]:
-                            data_idx = chunk.find(b'data')
-                            chunk = chunk[data_idx + 8:] if data_idx != -1 else chunk[44:]
-                            if not chunk:
-                                continue
+                    rest_pcm = await self._synthesize_sarvam_rest_pcm_8k(text)
+                    if rest_pcm:
                         if not first_byte_yielded:
                             first_byte_yielded = True
+                            ttfb_ms = int((time.time() - start_t) * 1000)
                             self.tts_first_byte_time = time.time()
-                        bytes_yielded += len(chunk)
-                        yield chunk
-                except Exception as dg_err:
-                    logger.error(f'[TTS Stream] Deepgram fallback also failed: {dg_err}')
+                            logger.info(f'[TTS Stream] Chunk #{idx} Sarvam REST fallback TTFB: {ttfb_ms}ms')
+                        bytes_yielded += len(rest_pcm)
+                        yield rest_pcm
+                        return
+                    raise RuntimeError("Sarvam REST returned empty PCM")
+                except Exception as rest_err:
+                    logger.error(f'[TTS Stream] Sarvam REST fallback also failed: {rest_err}')
                     raise
-            else:
-                raise
+            raise
 
             duration_ms = int((time.time() - start_t) * 1000)
             logger.info(f'[TTS Stream] Chunk #{idx} completed in {duration_ms}ms (yielded {bytes_yielded} bytes)')
@@ -813,12 +828,15 @@ class AsteriskVoiceSession:
                             pcm_8k = pcm_8k[data_idx + 8:] if data_idx != -1 else pcm_8k[44:]
                         logger.info(f'[TTS] Sarvam raw 8kHz: bytes={len(pcm_8k)}')
                     else:
-                        logger.warning(f'[TTS] Sarvam returned zero bytes for chunk #{chunk_idx}, falling back to Deepgram')
+                        logger.warning(f'[TTS] Sarvam WS returned zero bytes for chunk #{chunk_idx}, retrying via Sarvam REST')
                 except Exception as sarvam_err:
-                    logger.warning(f'[TTS] Sarvam synthesis failed ({sarvam_err}), falling back to Deepgram TTS')
+                    logger.warning(f'[TTS] Sarvam WS synthesis failed ({sarvam_err}), retrying via Sarvam REST with same voice')
                     pcm_8k = b''
 
-            if not pcm_8k:
+                if not pcm_8k:
+                    pcm_8k = await self._synthesize_sarvam_rest_pcm_8k(text)
+
+            if routed_provider != 'sarvam' and not pcm_8k:
                 # Deepgram streams 8kHz 16-bit linear PCM directly
                 try:
                     conn = await self._get_tts_conn('deepgram')
@@ -831,7 +849,7 @@ class AsteriskVoiceSession:
                     pcm_8k = b''.join(dg_chunks)
                     logger.info(f'[TTS] Deepgram raw: bytes={len(pcm_8k)}')
                 except Exception as dg_err:
-                    logger.error(f'[TTS] Deepgram fallback failed: {dg_err}')
+                    logger.error(f'[TTS] Deepgram synthesis failed: {dg_err}')
                     return b''
 
             ms = int((time.time() - start) * 1000)

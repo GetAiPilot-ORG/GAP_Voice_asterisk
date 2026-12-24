@@ -201,3 +201,93 @@ async def test_call_session_isolation_and_cleanup():
     assert cleaned is True
     assert "call-A" not in csm.active_calls
     assert "call-B" in csm.active_calls
+
+
+def test_prepare_for_tts_preserves_question_and_exclamation():
+    from app.services.sarvam_tts import prepare_for_tts
+    assert prepare_for_tts("Kya main demo book kar doon??") == "Kya main demo book kar doon?"
+    assert prepare_for_tts("Ji bilkul!!  Aap  bataiye...") == "Ji bilkul! Aap bataiye."
+
+
+@pytest.mark.asyncio
+async def test_cached_greeting_zero_pads_last_partial_frame():
+    from unittest.mock import MagicMock, AsyncMock
+    from app.services.asterisk_audiosocket import AsteriskVoiceSession
+
+    written_packets = []
+    writer = MagicMock()
+    writer.is_closing.return_value = False
+    writer.write.side_effect = lambda data: written_packets.append(data)
+    writer.drain = AsyncMock()
+
+    session = AsteriskVoiceSession(
+        reader=MagicMock(),
+        writer=writer,
+        call_uuid="uuid-pad-test",
+        context={"workspace_id": "ws-1", "agent_id": "ag-1", "agent_config": {}},
+    )
+    # 320 + 101 bytes -> 2 frames, second frame must be zero-padded to 320 bytes (323 bytes total packet)
+    await session._play_cached_greeting(b"\x11\x22" * 160 + b"\x33" * 101, "Hello")
+
+    assert len(written_packets) == 2
+    assert len(written_packets[0]) == 323
+    assert len(written_packets[1]) == 323
+    assert int.from_bytes(written_packets[1][1:3], "big") == 320
+
+
+@pytest.mark.asyncio
+async def test_greeting_protection_lasts_full_duration():
+    import time
+    from unittest.mock import MagicMock, patch
+    from app.services.asterisk_audiosocket import AsteriskVoiceSession
+    from app.services.stt_service import EVT_FINAL
+
+    session = AsteriskVoiceSession(
+        reader=MagicMock(),
+        writer=MagicMock(),
+        call_uuid="uuid-greet-protect",
+        context={"workspace_id": "ws-1", "agent_id": "ag-1", "agent_config": {}},
+    )
+    session.set_state("speaking")
+    session.greeting_active = True
+    session.greeting_protected = True
+    # Simulate 3.5s elapsed (> 1.5s old limit) while greeting is still playing
+    session.speaking_started_at = time.time() - 3.5
+    session.last_audio_energy = 20000.0
+
+    async def _fake_stream_live(*args, **kwargs):
+        yield EVT_FINAL, {"transcript": "Hello can you hear me"}
+
+    with patch("app.services.asterisk_audiosocket.STTService.stream_live", side_effect=_fake_stream_live):
+        await session.stt_loop()
+
+    # Must NOT have triggered barge-in or cleared greeting_protected prematurely
+    assert session.barge_in_event.is_set() is False
+    assert session.greeting_protected is True
+
+
+def test_capture_thread_stack_for_blocked_thread():
+    import threading
+    from app.services.asterisk_audiosocket import _capture_thread_stack
+
+    stack = _capture_thread_stack(threading.get_ident())
+    assert "test_capture_thread_stack_for_blocked_thread" in stack
+
+
+def test_is_idle_selector_stack():
+    from app.services.asterisk_audiosocket import _is_idle_selector_stack
+
+    idle_stack = (
+        '  File "/usr/lib/python3.12/asyncio/base_events.py", line 1922, in _run_once\n'
+        '    event_list = self._selector.select(timeout)\n'
+        '  File "/usr/lib/python3.12/selectors.py", line 468, in select\n'
+        '    fd_event_list = self._selector.poll(timeout)\n'
+    )
+    blocking_stack = (
+        '  File "/usr/lib/python3.12/asyncio/base_events.py", line 1922, in _run_once\n'
+        '    handle._run()\n'
+        '  File "/root/asterisk/backend/app/services/call_session_manager.py", line 80, in _query\n'
+        '    res = db.table("calls").select("*").execute()\n'
+    )
+    assert _is_idle_selector_stack(idle_stack) is True
+    assert _is_idle_selector_stack(blocking_stack) is False

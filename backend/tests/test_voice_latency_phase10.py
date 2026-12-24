@@ -312,3 +312,203 @@ async def test_e164_phone_sanitization_safety():
         )
         assert res_bad.allowed is False
         assert res_bad.reason_code == "invalid_number"
+
+
+@pytest.mark.asyncio
+async def test_sarvam_ws_failure_falls_back_to_sarvam_rest_not_deepgram():
+    """
+    Verifies that when Sarvam WS fails, _stream_tts_pcm_8k retries via Sarvam REST
+    with the same voice and never switches to Deepgram English.
+    """
+    from unittest.mock import AsyncMock
+
+    reader = MagicMock()
+    writer = MagicMock()
+    session = AsteriskVoiceSession(
+        reader=reader,
+        writer=writer,
+        call_uuid="uuid-sarvam-rest",
+        context={
+            "workspace_id": "ws-1",
+            "agent_id": "agent-1",
+            "agent_config": {
+                "tts_provider": "sarvam",
+                "voice_id": "shreya",
+                "language": "hi-IN",
+                "voice_speed": 1.02,
+            },
+        },
+    )
+
+    failing_ws = MagicMock()
+    async def _fail_speak(_text):
+        if False:
+            yield b""
+        raise RuntimeError("Sarvam WS down")
+    failing_ws.speak = _fail_speak
+
+    async def _fake_get_conn(provider):
+        if provider == "deepgram":
+            raise AssertionError("Must not fall back to Deepgram English voice")
+        return failing_ws
+
+    session._get_tts_conn = _fake_get_conn
+    session._synthesize_sarvam_rest_pcm_8k = AsyncMock(return_value=b"\x01\x00" * 160)
+
+    chunks = []
+    async for ch in session._stream_tts_pcm_8k("Namaste ji", 0):
+        chunks.append(ch)
+
+    assert b"".join(chunks) == b"\x01\x00" * 160
+    session._synthesize_sarvam_rest_pcm_8k.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_per_turn_commit_path_and_timers_recorded():
+    """
+    Verifies _schedule_commit records last_commit_path and monotonic commit timestamp.
+    """
+    import time
+    reader = MagicMock()
+    writer = MagicMock()
+    session = AsteriskVoiceSession(
+        reader=reader,
+        writer=writer,
+        call_uuid="uuid-turn-timers",
+        context={"workspace_id": "ws-1", "agent_id": "agent-1", "agent_config": {}},
+    )
+    session.t_last_caller_speech = time.monotonic() - 0.3
+    session.t_speech_final_mono = time.monotonic() - 0.1
+    session.accumulated_transcript = "Haan ji demo book karna hai"
+    session.cancel_llm_tts = MagicMock(side_effect=lambda: asyncio.sleep(0))
+    session.run_llm_tts_pipeline = MagicMock(side_effect=lambda _t: asyncio.sleep(0))
+
+    session._schedule_commit(0.0, commit_path="speech_final")
+    await session.turn_commit_task
+
+    assert session.last_commit_path == "speech_final"
+    assert session.t_commit_mono >= session.t_speech_final_mono
+    assert session.t_speech_final_mono >= session.t_last_caller_speech
+
+
+@pytest.mark.asyncio
+async def test_llm_generate_stream_logs_prompt_and_cached_tokens(caplog):
+    """
+    Verifies generate_stream passes stream_options={'include_usage': True},
+    handles usage-only final chunk (choices=[]), and logs prompt & cached tokens.
+    """
+    import logging
+    from unittest.mock import AsyncMock
+    from app.services.llm_service import LLMService
+
+    svc = LLMService(openai_key="test-key-usage")
+
+    tok_chunk = MagicMock()
+    tok_chunk.usage = None
+    choice = MagicMock()
+    choice.delta.content = "Ji bilkul!"
+    tok_chunk.choices = [choice]
+
+    usage_chunk = MagicMock()
+    usage_chunk.choices = []
+    usage_chunk.usage.prompt_tokens = 420
+    usage_chunk.usage.completion_tokens = 18
+    usage_chunk.usage.prompt_tokens_details.cached_tokens = 256
+
+    async def _fake_stream():
+        yield tok_chunk
+        yield usage_chunk
+
+    svc.openai_client = MagicMock()
+    svc.openai_client.chat.completions.create = AsyncMock(return_value=_fake_stream())
+
+    with caplog.at_level(logging.INFO):
+        out = []
+        async for t in svc.generate_stream("sys", [{"role": "user", "content": "hi"}]):
+            out.append(t)
+
+    assert "".join(out) == "Ji bilkul!"
+    assert svc.last_usage == {"prompt_tokens": 420, "cached_tokens": 256, "completion_tokens": 18}
+    assert "prompt_tokens=420 cached_tokens=256" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_sarvam_ws_mid_sentence_failure_does_not_repeat_via_rest():
+    """
+    Verifies that if Sarvam WS fails AFTER yielding at least one audio chunk,
+    _stream_tts_pcm_8k does NOT call REST fallback (avoiding sentence repetition).
+    """
+    from unittest.mock import AsyncMock
+
+    session = AsteriskVoiceSession(
+        reader=MagicMock(),
+        writer=MagicMock(),
+        call_uuid="uuid-mid-fail",
+        context={
+            "workspace_id": "ws-1",
+            "agent_id": "agent-1",
+            "agent_config": {
+                "tts_provider": "sarvam",
+                "voice_id": "shreya",
+                "language": "hi-IN",
+            },
+        },
+    )
+
+    partial_ws = MagicMock()
+    async def _partial_speak(_text):
+        yield b"\x01\x00" * 80
+        raise RuntimeError("Sarvam WS dropped mid-sentence")
+    partial_ws.speak = _partial_speak
+
+    async def _fake_get_conn(_provider):
+        return partial_ws
+
+    session._get_tts_conn = _fake_get_conn
+    session._synthesize_sarvam_rest_pcm_8k = AsyncMock(return_value=b"\x02\x00" * 160)
+
+    received = []
+    with pytest.raises(RuntimeError, match="mid-sentence"):
+        async for ch in session._stream_tts_pcm_8k("Namaste ji", 0):
+            received.append(ch)
+
+    assert len(received) == 1
+    session._synthesize_sarvam_rest_pcm_8k.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_tts_first_byte_recorded_only_for_first_chunk():
+    """
+    Verifies tts_first_byte_time and t_tts_first_byte_mono are set on chunk 0
+    and NOT overwritten by subsequent chunks in the same turn.
+    """
+    session = AsteriskVoiceSession(
+        reader=MagicMock(),
+        writer=MagicMock(),
+        call_uuid="uuid-first-byte",
+        context={"workspace_id": "ws-1", "agent_id": "agent-1", "agent_config": {"tts_provider": "sarvam", "voice_id": "shreya"}},
+    )
+    session.tts_first_byte_time = 0.0
+    session.t_tts_first_byte_mono = 0.0
+
+    fake_ws = MagicMock()
+    async def _speak(_text):
+        yield b"\x01\x00" * 160
+    fake_ws.speak = _speak
+
+    async def _fake_get_conn(_provider):
+        return fake_ws
+
+    session._get_tts_conn = _fake_get_conn
+
+    async for _ in session._stream_tts_pcm_8k("First chunk.", 0):
+        pass
+    first_wall = session.tts_first_byte_time
+    first_mono = session.t_tts_first_byte_mono
+    assert first_wall > 0 and first_mono > 0
+
+    await asyncio.sleep(0.02)
+    async for _ in session._stream_tts_pcm_8k("Second chunk.", 1):
+        pass
+    assert session.tts_first_byte_time == first_wall
+    assert session.t_tts_first_byte_mono == first_mono

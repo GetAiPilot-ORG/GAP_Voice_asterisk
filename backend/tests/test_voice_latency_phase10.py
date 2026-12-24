@@ -430,3 +430,47 @@ async def test_llm_generate_stream_logs_prompt_and_cached_tokens(caplog):
     assert "".join(out) == "Ji bilkul!"
     assert svc.last_usage == {"prompt_tokens": 420, "cached_tokens": 256, "completion_tokens": 18}
     assert "prompt_tokens=420 cached_tokens=256" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_sarvam_ws_mid_sentence_failure_does_not_repeat_via_rest():
+    """
+    Verifies that if Sarvam WS fails AFTER yielding at least one audio chunk,
+    _stream_tts_pcm_8k does NOT call REST fallback (avoiding sentence repetition).
+    """
+    from unittest.mock import AsyncMock
+
+    session = AsteriskVoiceSession(
+        reader=MagicMock(),
+        writer=MagicMock(),
+        call_uuid="uuid-mid-fail",
+        context={
+            "workspace_id": "ws-1",
+            "agent_id": "agent-1",
+            "agent_config": {
+                "tts_provider": "sarvam",
+                "voice_id": "shreya",
+                "language": "hi-IN",
+            },
+        },
+    )
+
+    partial_ws = MagicMock()
+    async def _partial_speak(_text):
+        yield b"\x01\x00" * 80
+        raise RuntimeError("Sarvam WS dropped mid-sentence")
+    partial_ws.speak = _partial_speak
+
+    async def _fake_get_conn(_provider):
+        return partial_ws
+
+    session._get_tts_conn = _fake_get_conn
+    session._synthesize_sarvam_rest_pcm_8k = AsyncMock(return_value=b"\x02\x00" * 160)
+
+    received = []
+    with pytest.raises(RuntimeError, match="mid-sentence"):
+        async for ch in session._stream_tts_pcm_8k("Namaste ji", 0):
+            received.append(ch)
+
+    assert len(received) == 1
+    session._synthesize_sarvam_rest_pcm_8k.assert_not_awaited()

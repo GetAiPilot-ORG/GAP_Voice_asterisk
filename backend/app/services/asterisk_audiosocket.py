@@ -774,6 +774,12 @@ class AsteriskVoiceSession:
                 yield chunk
         except Exception as e:
             if routed_provider == 'sarvam':
+                if first_byte_yielded or bytes_yielded > 0:
+                    logger.warning(
+                        f'[TTS Stream] Sarvam WS failed mid-sentence after {bytes_yielded} bytes ({e}); '
+                        f'skipping REST fallback to avoid repeating audio'
+                    )
+                    raise
                 logger.warning(f'[TTS Stream] Sarvam WS failed ({e}), retrying via Sarvam REST with same voice')
                 try:
                     rest_pcm = await self._synthesize_sarvam_rest_pcm_8k(text)

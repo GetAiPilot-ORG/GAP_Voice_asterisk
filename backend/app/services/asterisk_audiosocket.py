@@ -902,6 +902,9 @@ class AsteriskVoiceSession:
 
         self.set_state('processing')
         self.barge_in_event.clear()
+        if is_greeting:
+            self.greeting_active = True
+            self.greeting_protected = True
 
         if not is_greeting and transcript.strip():
             user_seq = self.message_sequence + 1
@@ -1633,17 +1636,14 @@ class AsteriskVoiceSession:
                         if not clean_text:
                             continue
 
-                        # Guard initial greeting against early line connect clicks and noise in first 1.5s
-                        if getattr(self, "greeting_protected", False):
+                        # Guard initial greeting for its full duration against line clicks, noise, and echo
+                        if getattr(self, "greeting_protected", False) or getattr(self, "greeting_active", False):
                             elapsed_speaking = time.time() - self.speaking_started_at
-                            if elapsed_speaking < 1.5:
-                                logger.debug(
-                                    f'[Barge-In] Greeting protected (elapsed={elapsed_speaking:.2f}s), '
-                                    f'suppressing early line audio: "{transcript}"'
-                                )
-                                continue
-                            else:
-                                self.greeting_protected = False
+                            logger.debug(
+                                f'[Barge-In] Greeting protected (full duration, elapsed={elapsed_speaking:.2f}s), '
+                                f'suppressing audio: "{transcript}"'
+                            )
+                            continue
 
                         words = clean_text.split()
 

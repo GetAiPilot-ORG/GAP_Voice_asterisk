@@ -233,3 +233,34 @@ async def test_cached_greeting_zero_pads_last_partial_frame():
     assert len(written_packets[0]) == 323
     assert len(written_packets[1]) == 323
     assert int.from_bytes(written_packets[1][1:3], "big") == 320
+
+
+@pytest.mark.asyncio
+async def test_greeting_protection_lasts_full_duration():
+    import time
+    from unittest.mock import MagicMock, patch
+    from app.services.asterisk_audiosocket import AsteriskVoiceSession
+    from app.services.stt_service import EVT_FINAL
+
+    session = AsteriskVoiceSession(
+        reader=MagicMock(),
+        writer=MagicMock(),
+        call_uuid="uuid-greet-protect",
+        context={"workspace_id": "ws-1", "agent_id": "ag-1", "agent_config": {}},
+    )
+    session.set_state("speaking")
+    session.greeting_active = True
+    session.greeting_protected = True
+    # Simulate 3.5s elapsed (> 1.5s old limit) while greeting is still playing
+    session.speaking_started_at = time.time() - 3.5
+    session.last_audio_energy = 20000.0
+
+    async def _fake_stream_live(*args, **kwargs):
+        yield EVT_FINAL, {"transcript": "Hello can you hear me"}
+
+    with patch("app.services.asterisk_audiosocket.STTService.stream_live", side_effect=_fake_stream_live):
+        await session.stt_loop()
+
+    # Must NOT have triggered barge-in or cleared greeting_protected prematurely
+    assert session.barge_in_event.is_set() is False
+    assert session.greeting_protected is True

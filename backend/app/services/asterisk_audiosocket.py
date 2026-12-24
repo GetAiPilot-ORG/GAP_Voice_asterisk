@@ -183,7 +183,7 @@ class AsteriskVoiceSession:
             return "complete", 0.0
         return "standard", 0.0
 
-    def _schedule_commit(self, wait_s: float) -> None:
+    def _schedule_commit(self, wait_s: float, commit_path: str = "unknown") -> None:
         """
         Schedules a turn commit after wait_s seconds.
         Cancels any existing commit task. At commit time, reads accumulated_transcript,
@@ -206,7 +206,9 @@ class AsteriskVoiceSession:
                 self.accumulated_transcript = ""
                 self.first_final_time = 0.0
                 self.turn_commit_timestamp = time.time()
-                logger.info(f"[TurnSM] Turn COMMITTED (after {int(wait_s*1000)}ms wait): '{text}'")
+                self.t_commit_mono = time.monotonic()
+                self.last_commit_path = commit_path
+                logger.info(f"[TurnSM] Turn COMMITTED via {commit_path} (after {int(wait_s*1000)}ms wait): '{text}'")
                 await self.cancel_llm_tts()
                 self.llm_tts_task = asyncio.create_task(
                     self.run_llm_tts_pipeline(text)
@@ -258,6 +260,12 @@ class AsteriskVoiceSession:
         self.first_final_time = 0.0
         self.turn_commit_timestamp = 0.0
         self.t_speech_final = 0.0
+        self.t_last_caller_speech = 0.0
+        self.t_speech_final_mono = 0.0
+        self.t_commit_mono = 0.0
+        self.t_tts_first_byte_mono = 0.0
+        self.t_first_frame_mono = 0.0
+        self.last_commit_path = "unknown"
         self.llm_service = LLMService(openai_key=settings.openai_api_key)
         # Serialises all writer.write()+drain() calls across pipeline tasks.
         # Prevents interleaved packets if a new pipeline starts while an old
@@ -759,6 +767,7 @@ class AsteriskVoiceSession:
                     first_byte_yielded = True
                     ttfb_ms = int((time.time() - start_t) * 1000)
                     self.tts_first_byte_time = time.time()
+                    self.t_tts_first_byte_mono = time.monotonic()
                     logger.info(f'[TTS Stream] Chunk #{idx} TTFB (first byte): {ttfb_ms}ms')
 
                 bytes_yielded += len(chunk)
@@ -773,6 +782,7 @@ class AsteriskVoiceSession:
                             first_byte_yielded = True
                             ttfb_ms = int((time.time() - start_t) * 1000)
                             self.tts_first_byte_time = time.time()
+                            self.t_tts_first_byte_mono = time.monotonic()
                             logger.info(f'[TTS Stream] Chunk #{idx} Sarvam REST fallback TTFB: {ttfb_ms}ms')
                         bytes_yielded += len(rest_pcm)
                         yield rest_pcm
@@ -897,6 +907,18 @@ class AsteriskVoiceSession:
         self.generation_id += 1
         current_gen = self.generation_id
         pipeline_start = time.time()
+        t_pipeline_mono = time.monotonic()
+        t_eos_mono = getattr(self, 't_last_caller_speech', 0.0)
+        t_sf_mono = getattr(self, 't_speech_final_mono', 0.0)
+        t_commit_mono = getattr(self, 't_commit_mono', 0.0) or t_pipeline_mono
+        commit_path = "greeting" if is_greeting else getattr(self, 'last_commit_path', 'unknown')
+        self.t_last_caller_speech = 0.0
+        self.t_speech_final_mono = 0.0
+        self.t_tts_first_byte_mono = 0.0
+        self.t_first_frame_mono = 0.0
+        self.tts_first_byte_time = 0.0
+        self.first_audio_frame_time = 0.0
+        t_llm_first_token_mono = 0.0
         pipeline_type = 'greeting' if is_greeting else 'response'
         logger.info(f'[Pipeline] STARTED {pipeline_type.upper()} for call {self.call_uuid} (gen={current_gen})')
 
@@ -1036,6 +1058,7 @@ class AsteriskVoiceSession:
                     if not first_token_logged:
                         first_token_logged = True
                         llm_first_token_time = time.time()
+                        t_llm_first_token_mono = time.monotonic()
                         logger.info(f'[Pipeline] LLM First Token Time: {int((llm_first_token_time - pipeline_start) * 1000)}ms')
                     full_response += token
 
@@ -1099,6 +1122,10 @@ class AsteriskVoiceSession:
                             logger.info(f'[AudioSocket] Writer closed mid-playback')
                             break
 
+                        if frame_count == 1:
+                            self.first_audio_frame_time = time.time()
+                            self.t_first_frame_mono = time.monotonic()
+
                         packet = bytes([0x10]) + len(chunk).to_bytes(2, 'big') + chunk
                         async with self._writer_lock:
                             self.writer.write(packet)
@@ -1136,11 +1163,22 @@ class AsteriskVoiceSession:
                 first_aud_ms = int((getattr(self, 'first_audio_frame_time', 0.0) - pipeline_start) * 1000) if getattr(self, 'first_audio_frame_time', 0.0) > 0 else None
                 playback_dur_ms = int((time.time() - getattr(self, 'first_audio_frame_time', pipeline_start)) * 1000)
 
+                def _delta_ms(t_end: float, t_start: float) -> Optional[int]:
+                    return int((t_end - t_start) * 1000) if (t_end > 0 and t_start > 0 and t_end >= t_start) else None
+
                 latency_turn = {
                     "event": "latency_turn",
                     "call_uuid": self.call_uuid,
                     "turn_id": assistant_seq,
+                    "commit_path": commit_path,
                     "commit_delay_ms": commit_delay_ms,
+                    "eos_to_speech_final_ms": _delta_ms(t_sf_mono, t_eos_mono),
+                    "eos_to_commit_ms": _delta_ms(t_commit_mono, t_eos_mono),
+                    "speech_final_to_commit_ms": _delta_ms(t_commit_mono, t_sf_mono),
+                    "commit_to_llm_first_token_ms": _delta_ms(t_llm_first_token_mono, t_commit_mono),
+                    "commit_to_tts_first_byte_ms": _delta_ms(self.t_tts_first_byte_mono, t_commit_mono),
+                    "commit_to_first_frame_ms": _delta_ms(self.t_first_frame_mono, t_commit_mono),
+                    "eos_to_first_frame_ms": _delta_ms(self.t_first_frame_mono, t_eos_mono),
                     "llm_first_token_ms": llm_tok_ms,
                     "first_sentence_ms": first_sent_ms,
                     "tts_first_byte_ms": tts_byte_ms,
@@ -1219,7 +1257,7 @@ class AsteriskVoiceSession:
 
                 # 1. LLM Reader Task
                 async def llm_reader():
-                    nonlocal first_token_logged, full_response, llm_first_token_time
+                    nonlocal first_token_logged, full_response, llm_first_token_time, t_llm_first_token_mono
                     try:
                         llm_stream = llm.generate_stream(
                             system_prompt=self._build_system_prompt(),
@@ -1235,6 +1273,7 @@ class AsteriskVoiceSession:
                             if not first_token_logged:
                                 first_token_logged = True
                                 llm_first_token_time = time.time()
+                                t_llm_first_token_mono = time.monotonic()
                                 logger.info(f'[Pipeline] LLM First Token Time: {int((llm_first_token_time - pipeline_start) * 1000)}ms')
 
                             full_response += token
@@ -1453,6 +1492,7 @@ class AsteriskVoiceSession:
                         if not first_frame_logged:
                             first_frame_logged = True
                             self.first_audio_frame_time = time.time()
+                            self.t_first_frame_mono = time.monotonic()
                             first_audio_ms = int((self.first_audio_frame_time - pipeline_start) * 1000)
                             logger.info(f"[Pipeline] First audio frame played at {first_audio_ms}ms for call {self.call_uuid}")
 
@@ -1543,11 +1583,22 @@ class AsteriskVoiceSession:
                 first_aud_ms = int((getattr(self, 'first_audio_frame_time', 0.0) - pipeline_start) * 1000) if getattr(self, 'first_audio_frame_time', 0.0) > 0 else None
                 playback_dur_ms = int((time.time() - getattr(self, 'first_audio_frame_time', pipeline_start)) * 1000)
 
+                def _delta_ms(t_end: float, t_start: float) -> Optional[int]:
+                    return int((t_end - t_start) * 1000) if (t_end > 0 and t_start > 0 and t_end >= t_start) else None
+
                 latency_turn = {
                     "event": "latency_turn",
                     "call_uuid": self.call_uuid,
                     "turn_id": assistant_seq,
+                    "commit_path": commit_path,
                     "commit_delay_ms": commit_delay_ms,
+                    "eos_to_speech_final_ms": _delta_ms(t_sf_mono, t_eos_mono),
+                    "eos_to_commit_ms": _delta_ms(t_commit_mono, t_eos_mono),
+                    "speech_final_to_commit_ms": _delta_ms(t_commit_mono, t_sf_mono),
+                    "commit_to_llm_first_token_ms": _delta_ms(t_llm_first_token_mono, t_commit_mono),
+                    "commit_to_tts_first_byte_ms": _delta_ms(self.t_tts_first_byte_mono, t_commit_mono),
+                    "commit_to_first_frame_ms": _delta_ms(self.t_first_frame_mono, t_commit_mono),
+                    "eos_to_first_frame_ms": _delta_ms(self.t_first_frame_mono, t_eos_mono),
                     "llm_first_token_ms": llm_tok_ms,
                     "first_sentence_ms": first_sent_ms,
                     "tts_first_byte_ms": tts_byte_ms,
@@ -1679,6 +1730,11 @@ class AsteriskVoiceSession:
                             await self.cancel_llm_tts()
                             if event_type in (EVT_SPEECH_FINAL, EVT_FINAL):
                                 logger.info(f'[Barge-In] Final speech turn during interruption: "{transcript}"')
+                                if event_type == EVT_SPEECH_FINAL:
+                                    self.t_speech_final = time.time()
+                                    self.t_speech_final_mono = time.monotonic()
+                                self.t_commit_mono = time.monotonic()
+                                self.last_commit_path = "barge_in_final"
                                 self.accumulated_transcript = clean_text
                                 self.llm_tts_task = asyncio.create_task(
                                     self.run_llm_tts_pipeline(clean_text)
@@ -1697,12 +1753,13 @@ class AsteriskVoiceSession:
                     elif event_type in (EVT_SPEECH_FINAL, EVT_FINAL):
                         if event_type == EVT_SPEECH_FINAL:
                             self.t_speech_final = time.time()
+                            self.t_speech_final_mono = time.monotonic()
 
                         # If transcript is empty:
                         if not clean_text:
                             if event_type == EVT_SPEECH_FINAL and self.accumulated_transcript.strip():
                                 logger.info("[TurnSM] Empty transcript on SPEECH_FINAL with non-empty accumulator -> immediate commit")
-                                self._schedule_commit(0.0)
+                                self._schedule_commit(0.0, commit_path="speech_final_empty_acc")
                             continue
 
                         self.turn_state = 'POSSIBLE_END'
@@ -1715,26 +1772,26 @@ class AsteriskVoiceSession:
                         # Hard cap: max 1.2s wait after first final
                         if time.time() - self.first_final_time >= 1.2:
                             logger.info("[TurnSM] Hard cap (1.2s) reached since first final -> immediate commit")
-                            self._schedule_commit(0.0)
+                            self._schedule_commit(0.0, commit_path="hard_cap_1_2s")
                         elif event_type == EVT_SPEECH_FINAL:
                             acc_words = self.accumulated_transcript.split()
                             last_w = acc_words[-1].lower() if acc_words else ""
                             if last_w in self.TRAILING_CONNECTORS:
                                 wait_s = voice_cfg.TURN_COMMIT_CONNECTOR_WAIT_MS / 1000.0
                                 logger.info(f"[TurnSM] Trailing connector '{last_w}' on SPEECH_FINAL, pausing {int(wait_s*1000)}ms")
-                                self._schedule_commit(wait_s)
+                                self._schedule_commit(wait_s, commit_path="speech_final_connector")
                             else:
                                 logger.info("[TurnSM] SPEECH_FINAL on complete utterance -> immediate commit")
-                                self._schedule_commit(0.0)
+                                self._schedule_commit(0.0, commit_path="speech_final")
                         elif event_type == EVT_FINAL:
                             safety_wait = voice_cfg.TURN_COMMIT_SAFETY_NET_MS / 1000.0
                             logger.info(f"[TurnSM] EVT_FINAL received, scheduling safety net commit in {int(safety_wait*1000)}ms")
-                            self._schedule_commit(safety_wait)
+                            self._schedule_commit(safety_wait, commit_path="safety_net_final")
 
                     elif event_type == EVT_UTTERANCE_END:
                         if self.accumulated_transcript.strip():
                             logger.info("[TurnSM] EVT_UTTERANCE_END with non-empty accumulator -> immediate commit")
-                            self._schedule_commit(0.0)
+                            self._schedule_commit(0.0, commit_path="utterance_end")
 
                 elif event_type == EVT_ERROR:
                     logger.error(f'[STT error] {payload}')
@@ -1789,6 +1846,8 @@ class AsteriskVoiceSession:
                 elif msg_type in (16, 1):
                     if len(payload) > 0 and msg_type == 16:
                         self.last_audio_energy = calculate_pcm_rms(payload)
+                        if self.last_audio_energy >= 350.0:
+                            self.t_last_caller_speech = time.monotonic()
                         if self.stt_task is None or self.stt_task.done():
                             logger.warning('[AudioSocket] STT task was done/dead - restarting')
                             self.stt_task = asyncio.create_task(self.stt_loop())

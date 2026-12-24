@@ -361,3 +361,31 @@ async def test_sarvam_ws_failure_falls_back_to_sarvam_rest_not_deepgram():
 
     assert b"".join(chunks) == b"\x01\x00" * 160
     session._synthesize_sarvam_rest_pcm_8k.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_per_turn_commit_path_and_timers_recorded():
+    """
+    Verifies _schedule_commit records last_commit_path and monotonic commit timestamp.
+    """
+    import time
+    reader = MagicMock()
+    writer = MagicMock()
+    session = AsteriskVoiceSession(
+        reader=reader,
+        writer=writer,
+        call_uuid="uuid-turn-timers",
+        context={"workspace_id": "ws-1", "agent_id": "agent-1", "agent_config": {}},
+    )
+    session.t_last_caller_speech = time.monotonic() - 0.3
+    session.t_speech_final_mono = time.monotonic() - 0.1
+    session.accumulated_transcript = "Haan ji demo book karna hai"
+    session.cancel_llm_tts = MagicMock(side_effect=lambda: asyncio.sleep(0))
+    session.run_llm_tts_pipeline = MagicMock(side_effect=lambda _t: asyncio.sleep(0))
+
+    session._schedule_commit(0.0, commit_path="speech_final")
+    await session.turn_commit_task
+
+    assert session.last_commit_path == "speech_final"
+    assert session.t_commit_mono >= session.t_speech_final_mono
+    assert session.t_speech_final_mono >= session.t_last_caller_speech

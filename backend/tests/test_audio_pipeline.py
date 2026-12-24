@@ -264,3 +264,11 @@ async def test_greeting_protection_lasts_full_duration():
     # Must NOT have triggered barge-in or cleared greeting_protected prematurely
     assert session.barge_in_event.is_set() is False
     assert session.greeting_protected is True
+
+
+def test_capture_thread_stack_for_blocked_thread():
+    import threading
+    from app.services.asterisk_audiosocket import _capture_thread_stack
+
+    stack = _capture_thread_stack(threading.get_ident())
+    assert "test_capture_thread_stack_for_blocked_thread" in stack

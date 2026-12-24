@@ -2071,23 +2071,54 @@ class AsteriskAudioSocketServer:
 
 _audiosocket_server: Optional[AsteriskAudioSocketServer] = None
 
+
+def _capture_thread_stack(thread_id: int) -> str:
+    """Return formatted stack trace for the given thread ID."""
+    import sys
+    frame = sys._current_frames().get(thread_id)
+    if frame is None:
+        return "<frame unavailable>"
+    return "".join(traceback.format_stack(frame))
+
+
 async def _monitor_event_loop_lag():
-    while True:
-        try:
-            t0 = time.monotonic()
-            await asyncio.sleep(0.100)
-            actual = time.monotonic() - t0
-            lag_ms = (actual - 0.100) * 1000
-            if lag_ms > 20.0:
+    import threading
+    main_thread_id = threading.get_ident()
+    last_tick = time.monotonic()
+    stop_event = threading.Event()
+    dumped_current_stall = False
+
+    def _watchdog():
+        nonlocal dumped_current_stall
+        while not stop_event.wait(0.020):
+            blocked_ms = (time.monotonic() - last_tick) * 1000.0
+            if blocked_ms > 40.0 and not dumped_current_stall:
+                dumped_current_stall = True
                 active_count = len(_audiosocket_server.active_connections) if _audiosocket_server else 0
-                if lag_ms > 50.0:
-                    logger.warning(f"[EventLoopLag] High asyncio loop lag: {lag_ms:.1f}ms (Active calls: {active_count})")
-                else:
-                    logger.info(f"[EventLoopLag] Loop lag: {lag_ms:.1f}ms (Active calls: {active_count})")
-        except asyncio.CancelledError:
-            break
-        except Exception:
-            pass
+                stack_str = _capture_thread_stack(main_thread_id)
+                logger.warning(
+                    f"[EventLoopBlock] Main event loop blocked for {blocked_ms:.1f}ms "
+                    f"(Active calls: {active_count})\n{stack_str}"
+                )
+
+    watchdog_thread = threading.Thread(target=_watchdog, name="event-loop-watchdog", daemon=True)
+    watchdog_thread.start()
+
+    try:
+        while True:
+            t0 = time.monotonic()
+            last_tick = t0
+            dumped_current_stall = False
+            await asyncio.sleep(0.020)
+            actual = time.monotonic() - t0
+            lag_ms = (actual - 0.020) * 1000
+            if lag_ms > 40.0:
+                active_count = len(_audiosocket_server.active_connections) if _audiosocket_server else 0
+                logger.warning(f"[EventLoopLag] High asyncio loop lag: {lag_ms:.1f}ms (Active calls: {active_count})")
+    except asyncio.CancelledError:
+        pass
+    finally:
+        stop_event.set()
 
 async def start_audiosocket_server(host: str, port: int) -> None:
     global _audiosocket_server

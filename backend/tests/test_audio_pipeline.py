@@ -207,3 +207,29 @@ def test_prepare_for_tts_preserves_question_and_exclamation():
     from app.services.sarvam_tts import prepare_for_tts
     assert prepare_for_tts("Kya main demo book kar doon??") == "Kya main demo book kar doon?"
     assert prepare_for_tts("Ji bilkul!!  Aap  bataiye...") == "Ji bilkul! Aap bataiye."
+
+
+@pytest.mark.asyncio
+async def test_cached_greeting_zero_pads_last_partial_frame():
+    from unittest.mock import MagicMock, AsyncMock
+    from app.services.asterisk_audiosocket import AsteriskVoiceSession
+
+    written_packets = []
+    writer = MagicMock()
+    writer.is_closing.return_value = False
+    writer.write.side_effect = lambda data: written_packets.append(data)
+    writer.drain = AsyncMock()
+
+    session = AsteriskVoiceSession(
+        reader=MagicMock(),
+        writer=writer,
+        call_uuid="uuid-pad-test",
+        context={"workspace_id": "ws-1", "agent_id": "ag-1", "agent_config": {}},
+    )
+    # 320 + 101 bytes -> 2 frames, second frame must be zero-padded to 320 bytes (323 bytes total packet)
+    await session._play_cached_greeting(b"\x11\x22" * 160 + b"\x33" * 101, "Hello")
+
+    assert len(written_packets) == 2
+    assert len(written_packets[0]) == 323
+    assert len(written_packets[1]) == 323
+    assert int.from_bytes(written_packets[1][1:3], "big") == 320

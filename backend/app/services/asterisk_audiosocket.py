@@ -82,6 +82,15 @@ def format_packet(msg_type: int, payload: bytes) -> bytes:
     return header + payload
 
 
+def _pad_pcm_frame_320(chunk: bytes) -> bytes:
+    """Ensure a 20ms AudioSocket PCM frame is 2-byte aligned and zero-padded to 320 bytes."""
+    if len(chunk) % 2 != 0:
+        chunk = chunk[:-1]
+    if len(chunk) < 320:
+        chunk = chunk + b'\x00' * (320 - len(chunk))
+    return chunk
+
+
 class CallMediaDiagnostics:
     """Per-call structured diagnostics for telephony AudioSocket media path verification."""
     def __init__(self, call_uuid: str):
@@ -507,7 +516,7 @@ class AsteriskVoiceSession:
             while offset < total_bytes and not self.barge_in_event.is_set():
                 if self.generation_id != current_gen:
                     break
-                chunk = pcm_8k[offset:offset+320]
+                chunk = _pad_pcm_frame_320(pcm_8k[offset:offset+320])
                 offset += 320
 
                 if self.writer.is_closing():
@@ -1074,7 +1083,7 @@ class AsteriskVoiceSession:
                     next_send_time = time.monotonic()
 
                     while offset < pcm_bytes and not self.barge_in_event.is_set():
-                        chunk = pcm_8k[offset:offset+320]
+                        chunk = _pad_pcm_frame_320(pcm_8k[offset:offset+320])
                         offset += 320
                         frame_count += 1
 

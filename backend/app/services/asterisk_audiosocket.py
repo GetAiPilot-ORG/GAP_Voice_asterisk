@@ -2092,6 +2092,24 @@ def _capture_thread_stack(thread_id: int) -> str:
     return "".join(traceback.format_stack(frame))
 
 
+def _is_idle_selector_stack(stack_str: str) -> bool:
+    """Return True if the innermost frame is waiting inside the OS/asyncio/uvloop selector."""
+    lines = [ln.strip() for ln in stack_str.strip().splitlines() if ln.strip()]
+    if not lines:
+        return False
+    tail = "\n".join(lines[-4:])
+    idle_markers = (
+        "selectors.py",
+        "epoll.poll",
+        "kqueue.control",
+        "select.select",
+        "self._selector.select(",
+        "IocpProactor",
+        "uvloop/loop.pyx",
+    )
+    return any(marker in tail for marker in idle_markers)
+
+
 async def _monitor_event_loop_lag():
     import threading
     main_thread_id = threading.get_ident()
@@ -2104,9 +2122,11 @@ async def _monitor_event_loop_lag():
         while not stop_event.wait(0.020):
             blocked_ms = (time.monotonic() - last_tick) * 1000.0
             if blocked_ms > 40.0 and not dumped_current_stall:
+                stack_str = _capture_thread_stack(main_thread_id)
+                if _is_idle_selector_stack(stack_str):
+                    continue
                 dumped_current_stall = True
                 active_count = len(_audiosocket_server.active_connections) if _audiosocket_server else 0
-                stack_str = _capture_thread_stack(main_thread_id)
                 logger.warning(
                     f"[EventLoopBlock] Main event loop blocked for {blocked_ms:.1f}ms "
                     f"(Active calls: {active_count})\n{stack_str}"

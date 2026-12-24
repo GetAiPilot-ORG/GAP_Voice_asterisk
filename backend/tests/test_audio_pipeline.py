@@ -272,3 +272,22 @@ def test_capture_thread_stack_for_blocked_thread():
 
     stack = _capture_thread_stack(threading.get_ident())
     assert "test_capture_thread_stack_for_blocked_thread" in stack
+
+
+def test_is_idle_selector_stack():
+    from app.services.asterisk_audiosocket import _is_idle_selector_stack
+
+    idle_stack = (
+        '  File "/usr/lib/python3.12/asyncio/base_events.py", line 1922, in _run_once\n'
+        '    event_list = self._selector.select(timeout)\n'
+        '  File "/usr/lib/python3.12/selectors.py", line 468, in select\n'
+        '    fd_event_list = self._selector.poll(timeout)\n'
+    )
+    blocking_stack = (
+        '  File "/usr/lib/python3.12/asyncio/base_events.py", line 1922, in _run_once\n'
+        '    handle._run()\n'
+        '  File "/root/asterisk/backend/app/services/call_session_manager.py", line 80, in _query\n'
+        '    res = db.table("calls").select("*").execute()\n'
+    )
+    assert _is_idle_selector_stack(idle_stack) is True
+    assert _is_idle_selector_stack(blocking_stack) is False

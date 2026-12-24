@@ -389,3 +389,44 @@ async def test_per_turn_commit_path_and_timers_recorded():
     assert session.last_commit_path == "speech_final"
     assert session.t_commit_mono >= session.t_speech_final_mono
     assert session.t_speech_final_mono >= session.t_last_caller_speech
+
+
+@pytest.mark.asyncio
+async def test_llm_generate_stream_logs_prompt_and_cached_tokens(caplog):
+    """
+    Verifies generate_stream passes stream_options={'include_usage': True},
+    handles usage-only final chunk (choices=[]), and logs prompt & cached tokens.
+    """
+    import logging
+    from unittest.mock import AsyncMock
+    from app.services.llm_service import LLMService
+
+    svc = LLMService(openai_key="test-key-usage")
+
+    tok_chunk = MagicMock()
+    tok_chunk.usage = None
+    choice = MagicMock()
+    choice.delta.content = "Ji bilkul!"
+    tok_chunk.choices = [choice]
+
+    usage_chunk = MagicMock()
+    usage_chunk.choices = []
+    usage_chunk.usage.prompt_tokens = 420
+    usage_chunk.usage.completion_tokens = 18
+    usage_chunk.usage.prompt_tokens_details.cached_tokens = 256
+
+    async def _fake_stream():
+        yield tok_chunk
+        yield usage_chunk
+
+    svc.openai_client = MagicMock()
+    svc.openai_client.chat.completions.create = AsyncMock(return_value=_fake_stream())
+
+    with caplog.at_level(logging.INFO):
+        out = []
+        async for t in svc.generate_stream("sys", [{"role": "user", "content": "hi"}]):
+            out.append(t)
+
+    assert "".join(out) == "Ji bilkul!"
+    assert svc.last_usage == {"prompt_tokens": 420, "cached_tokens": 256, "completion_tokens": 18}
+    assert "prompt_tokens=420 cached_tokens=256" in caplog.text

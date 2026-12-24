@@ -1167,8 +1167,9 @@ class AsteriskVoiceSession:
 
                     last_word = words_list[-1]
 
-                    # Complete sentence ending (. ? ! ।)
-                    if ends_with_sentence_punc(last_word):
+                    # Complete sentence ending (. ? ! ।) — require >= 4 words so 1-3 word openers
+                    # ("Ji bilkul!", "Theek hai.") stay attached to the main sentence without prosody breaks
+                    if ends_with_sentence_punc(last_word) and num_words >= 4:
                         return True
 
                     # Fast First Chunk: release at pause punctuation after >= 4 words, or >= 6 words total

@@ -402,9 +402,9 @@ class AsteriskVoiceSession:
             # Fallback override if the block is not structured
             if is_hindi:
                 if gender == 'male':
-                    base += "\n\nOVERRIDE: आप एक पुरुष (male) भारतीय वॉयस असिस्टेंट हैं। बातचीत में पुल्लिंग हिंदी व्याकरण नियमों का उपयोग करें, जैसे: 'सकता हूँ', 'गया', 'लेता हूँ', 'देता हूँ'। स्त्रीलिंग शब्द या क्रियाओं का उपयोग न करें।"
+                    base += "\n\nOVERRIDE: You are a male Indian voice assistant. Speak in natural Hinglish (mix of Hindi and English), using male grammar: 'kar sakta hoon', 'samajh gaya', 'bata deta hoon'. Do NOT use female phrases or pure formal Hindi."
                 else:
-                    base += "\n\nOVERRIDE: आप एक महिला (female) भारतीय वॉयस असिस्टेंट हैं। बातचीत में स्त्रीलिंग हिंदी व्याकरण नियमों का उपयोग करें, जैसे: 'सकती हूँ', 'गई', 'लेती हूँ', 'देती हूँ'। पुल्लिंग शब्द या क्रियाओं का उपयोग न करें।"
+                    base += "\n\nOVERRIDE: You are a female Indian voice assistant. Speak in natural Hinglish (mix of Hindi and English), using female grammar: 'kar sakti hoon', 'samajh gayi', 'bata deti hoon'. Do NOT use male phrases or pure formal Hindi."
             else:
                 if gender == 'male':
                     base += "\n\nOVERRIDE: You are a male Indian voice assistant. Use male Hinglish grammar rules: 'sakta hoon', 'gaya', 'leta hoon', 'deta hoon'. Do NOT use female phrases."
@@ -414,8 +414,8 @@ class AsteriskVoiceSession:
         # Strict phone/voice rules: maximum 20 words per reply, first sentence under 12 words
         if is_hindi:
             voice_prefix = (
-                "You are a real-time voice assistant on a phone call. You MUST answer in short, natural Hindi (Devanagari script). "
-                "Do NOT use Roman Hinglish. Speak and reply using clean, conversational Hindi. "
+                "You are a real-time voice assistant on a phone call. You MUST speak in natural, conversational Hinglish "
+                "(everyday spoken Hindi mixed with common English words like website, ads, plan, price, demo, call — NOT pure/formal Hindi). "
                 "Maximum 20 words per reply. First sentence under 12 words. One idea per reply. "
                 "Never read lists or full price tables unless the caller asks; summarize and offer details. "
                 "Keep replies brief, direct, and conversational."

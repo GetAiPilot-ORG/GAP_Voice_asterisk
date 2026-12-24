@@ -291,3 +291,37 @@ def test_is_idle_selector_stack():
     )
     assert _is_idle_selector_stack(idle_stack) is True
     assert _is_idle_selector_stack(blocking_stack) is False
+
+
+def test_speech_chunker_avoids_splitting_before_last_words():
+    from app.services.asterisk_audiosocket import pop_ready_speech_chunk
+
+    def _chunk_sentence(text: str, is_first: bool = False) -> list[str]:
+        words = []
+        chunks = []
+        first = is_first
+        for w in text.split():
+            words.append(w)
+            ready = pop_ready_speech_chunk(words, first)
+            if ready:
+                chunks.append(ready)
+                first = False
+        if words:
+            chunks.append(" ".join(words))
+        return chunks
+
+    # Example 1: 11-word sentence with comma right before last word — must NOT split off "bataiye."
+    ex1 = "Agar aapko aur kuch chahiye ya koi aur detail deni hai, bataiye."
+    assert _chunk_sentence(ex1, is_first=True) == [ex1]
+    assert _chunk_sentence(ex1, is_first=False) == [ex1]
+
+    # Example 2: 11-13 word question — must NOT split off "chahiye?" / "chahte hain?"
+    ex2 = "Aap beauty parlor ke liye footer mein newsletter section chahte hain?"
+    assert _chunk_sentence(ex2, is_first=True) == [ex2]
+    assert _chunk_sentence(ex2, is_first=False) == [ex2]
+
+    # Long multi-clause sentence (> 15 words) STILL splits for low latency
+    long_ex = "Ji bilkul, hamare end-to-end plans sirf 9999 rupees se start hote hain, aur ismein website bhi milti hai."
+    long_chunks = _chunk_sentence(long_ex, is_first=True)
+    assert len(long_chunks) == 2
+    assert long_chunks[0].endswith(",")

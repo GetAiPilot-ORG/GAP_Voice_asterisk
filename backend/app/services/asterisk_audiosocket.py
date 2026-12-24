@@ -82,6 +82,74 @@ def format_packet(msg_type: int, payload: bytes) -> bytes:
     return header + payload
 
 
+_CHUNKER_PROTECTED_WORDS = {
+    "hai", "hoon", "ka", "ki", "ke", "ko", "se", "aur", "lekin", "because",
+    "that", "to", "of", "raha", "rahi", "kyunki",
+}
+_CHUNKER_LOOKAHEAD_WORDS = 3
+
+
+def _ends_with_sentence_punc(word: str) -> bool:
+    return len(word) > 0 and word[-1] in ('.', '?', '!', '\u0964')
+
+
+def _ends_with_pause_punc(word: str) -> bool:
+    return len(word) > 0 and word[-1] in (',', ';', ':')
+
+
+def _is_protected_chunk_word(word: str) -> bool:
+    return word.lower().strip(".,?!:;।") in _CHUNKER_PROTECTED_WORDS
+
+
+def pop_ready_speech_chunk(words_list: list[str], is_first: bool) -> Optional[str]:
+    """
+    Decides whether words_list has a ready TTS chunk and returns it (mutating words_list).
+    Uses a 3-word lookahead for mid-sentence splits so sentences are never split
+    just 1-3 words before their ending punctuation.
+    """
+    num_words = len(words_list)
+    if num_words == 0:
+        return None
+
+    # 1. Complete sentence ending (. ? ! ।) — release immediately (>= 4 words)
+    if _ends_with_sentence_punc(words_list[-1]) and num_words >= 4:
+        chunk_text = ' '.join(words_list)
+        words_list.clear()
+        return chunk_text
+
+    min_pause_words = voice_cfg.TTS_CHUNK_FIRST_WORD_MIN if is_first else voice_cfg.TTS_CHUNK_WORD_MIN
+    max_words = voice_cfg.TTS_CHUNK_FIRST_WORD_MAX if is_first else 18
+
+    # 2. Only split mid-sentence once >= 3 lookahead words confirm the sentence didn't just end
+    if num_words - _CHUNKER_LOOKAHEAD_WORDS <= 0:
+        return None
+
+    search_end = num_words - _CHUNKER_LOOKAHEAD_WORDS
+    split_idx: Optional[int] = None
+
+    # Prefer a pause punctuation boundary once min_pause_words is reached
+    for idx in range(min_pause_words - 1, search_end):
+        w = words_list[idx]
+        if _ends_with_pause_punc(w) and not _is_protected_chunk_word(w):
+            split_idx = idx
+            break
+
+    # Otherwise split at max_words (if not a protected trailing word)
+    if split_idx is None and search_end >= max_words:
+        candidate = max_words - 1
+        while candidate < search_end and _is_protected_chunk_word(words_list[candidate]):
+            candidate += 1
+        if candidate < search_end:
+            split_idx = candidate
+
+    if split_idx is not None:
+        chunk_text = ' '.join(words_list[:split_idx + 1])
+        del words_list[:split_idx + 1]
+        return chunk_text
+
+    return None
+
+
 def _pad_pcm_frame_320(chunk: bytes) -> bytes:
     """Ensure a 20ms AudioSocket PCM frame is 2-byte aligned and zero-padded to 320 bytes."""
     if len(chunk) % 2 != 0:
@@ -1226,48 +1294,6 @@ class AsteriskVoiceSession:
                 playback_buffer = bytearray()
                 playback_offset = 0
 
-                # Protected / Conjunction Words
-                PROTECTED_WORDS = {
-                    "hai", "hoon", "ka", "ki", "ke", "ko", "se", "aur", "lekin", "because", 
-                    "that", "to", "of", "raha", "rahi", "kyunki"
-                }
-
-                def ends_with_sentence_punc(word: str) -> bool:
-                    return len(word) > 0 and word[-1] in ('.', '?', '!', '\u0964')
-
-                def ends_with_pause_punc(word: str) -> bool:
-                    return len(word) > 0 and word[-1] in (',', ';', ':')
-
-                def is_protected_word(word: str) -> bool:
-                    return word.lower().strip(".,?!:;।") in PROTECTED_WORDS
-
-                def should_release(words_list: list[str], is_first: bool) -> bool:
-                    num_words = len(words_list)
-                    if num_words == 0:
-                        return False
-
-                    last_word = words_list[-1]
-
-                    # Complete sentence ending (. ? ! ।) — require >= 4 words so 1-3 word openers
-                    # ("Ji bilkul!", "Theek hai.") stay attached to the main sentence without prosody breaks
-                    if ends_with_sentence_punc(last_word) and num_words >= 4:
-                        return True
-
-                    # Fast First Chunk: release at pause punctuation after >= 4 words, or >= 6 words total
-                    if is_first:
-                        if ends_with_pause_punc(last_word) and num_words >= voice_cfg.TTS_CHUNK_FIRST_WORD_MIN:
-                            return True
-                        if num_words >= voice_cfg.TTS_CHUNK_FIRST_WORD_MAX and not is_protected_word(last_word):
-                            return True
-                    else:
-                        # Subsequent chunks: release at pause punctuation after >= TTS_CHUNK_WORD_MIN words, or 18 words max
-                        if ends_with_pause_punc(last_word) and num_words >= voice_cfg.TTS_CHUNK_WORD_MIN and not is_protected_word(last_word):
-                            return True
-                        if num_words >= 18 and not is_protected_word(last_word):
-                            return True
-
-                    return False
-
                 # 1. LLM Reader Task
                 async def llm_reader():
                     nonlocal first_token_logged, full_response, llm_first_token_time, t_llm_first_token_mono
@@ -1348,8 +1374,8 @@ class AsteriskVoiceSession:
                             for word in completed_words:
                                 words_list.append(word)
 
-                                if should_release(words_list, is_first_chunk):
-                                    chunk_text = ' '.join(words_list)
+                                chunk_text = pop_ready_speech_chunk(words_list, is_first_chunk)
+                                if chunk_text:
                                     if not first_sentence_ready_time:
                                         first_sentence_ready_time = time.time()
                                     logger.info(f"[Pipeline] Sentence {sentence_idx} Ready: '{chunk_text[:50]}'")
@@ -1358,7 +1384,6 @@ class AsteriskVoiceSession:
                                     max_built_idx = sentence_idx
 
                                     sentence_idx += 1
-                                    words_list = []
                                     is_first_chunk = False
 
                         if token_buffer.strip():

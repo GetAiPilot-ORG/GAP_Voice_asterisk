@@ -201,3 +201,9 @@ async def test_call_session_isolation_and_cleanup():
     assert cleaned is True
     assert "call-A" not in csm.active_calls
     assert "call-B" in csm.active_calls
+
+
+def test_prepare_for_tts_preserves_question_and_exclamation():
+    from app.services.sarvam_tts import prepare_for_tts
+    assert prepare_for_tts("Kya main demo book kar doon??") == "Kya main demo book kar doon?"
+    assert prepare_for_tts("Ji bilkul!!  Aap  bataiye...") == "Ji bilkul! Aap bataiye."

@@ -17,26 +17,24 @@ logger = logging.getLogger(__name__)
 def prepare_for_tts(text: str) -> str:
     """
     Preprocess text before sending to Sarvam TTS to improve naturalness:
-    - Replace all question marks (?) and exclamation marks (!) with periods (.)
-    - Collapse repeated punctuation (e.g. consecutive periods or commas)
+    - Preserve '?' and '!' for natural question/prosody intonation
+    - Collapse repeated punctuation (e.g. consecutive periods, question marks, exclamation marks, or commas)
     - Normalize whitespace
-    - Remove duplicate punctuation sequences
     """
     if not text:
         return text
-    
-    # 1. Replace all question marks (?) and exclamation marks (!) with periods (.)
-    processed = text.replace('?', '.').replace('!', '.')
-    
-    # 2. Collapse repeated/duplicate periods (including spaces between them) to a single period
-    processed = re.sub(r'\.[\s\.]*\.', '.', processed)
-    
-    # 3. Collapse repeated/duplicate commas
+
+    # 1. Collapse repeated/duplicate punctuation while preserving '?' and '!'
+    processed = re.sub(r'\.[\s\.]*\.', '.', text)
+    processed = re.sub(r'\?[\s\?]*\?', '?', processed)
+    processed = re.sub(r'![\s!]*!', '!', processed)
+
+    # 2. Collapse repeated/duplicate commas
     processed = re.sub(r',[\s,]*,', ',', processed)
-    
-    # 4. Normalize whitespace: collapse multiple spaces/tabs/newlines to a single space
+
+    # 3. Normalize whitespace: collapse multiple spaces/tabs/newlines to a single space
     processed = re.sub(r'\s+', ' ', processed)
-    
+
     return processed.strip()
 
 SARVAM_REST_URL = "https://api.sarvam.ai/text-to-speech"

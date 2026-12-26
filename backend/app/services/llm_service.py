@@ -77,6 +77,7 @@ class LLMService:
     def __init__(self, openai_key: Optional[str], anthropic_key: Optional[str] = None):
         self.openai_key = openai_key
         self.openai_client = get_openai_client(openai_key) if openai_key else None
+        self.last_usage: Optional[Dict[str, int]] = None
 
     # ──────────────────────────────────────────
     # Non-streaming (used by phone webhook)
@@ -142,14 +143,37 @@ class LLMService:
         start_time = time.time()
         first_token_logged = False
         try:
+            self.last_usage = None
             stream = await self.openai_client.chat.completions.create(
                 model=model_to_use,
                 messages=[{"role": "system", "content": system_prompt}] + messages,
                 temperature=temperature,
                 max_tokens=max_tokens,
                 stream=True,
+                stream_options={"include_usage": True},
             )
             async for chunk in stream:
+                usage = getattr(chunk, "usage", None)
+                if usage is not None:
+                    prompt_tokens = getattr(usage, "prompt_tokens", 0) or 0
+                    completion_tokens = getattr(usage, "completion_tokens", 0) or 0
+                    details = getattr(usage, "prompt_tokens_details", None)
+                    cached_tokens = (getattr(details, "cached_tokens", 0) or 0) if details is not None else 0
+                    self.last_usage = {
+                        "prompt_tokens": prompt_tokens,
+                        "cached_tokens": cached_tokens,
+                        "completion_tokens": completion_tokens,
+                    }
+                    logger.info(
+                        "[LLM Usage] model=%s prompt_tokens=%d cached_tokens=%d completion_tokens=%d",
+                        model_to_use,
+                        prompt_tokens,
+                        cached_tokens,
+                        completion_tokens,
+                    )
+
+                if not chunk.choices:
+                    continue
                 delta = chunk.choices[0].delta.content
                 if delta:
                     if not first_token_logged:

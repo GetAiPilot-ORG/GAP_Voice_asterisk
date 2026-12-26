@@ -17,26 +17,24 @@ logger = logging.getLogger(__name__)
 def prepare_for_tts(text: str) -> str:
     """
     Preprocess text before sending to Sarvam TTS to improve naturalness:
-    - Replace all question marks (?) and exclamation marks (!) with periods (.)
-    - Collapse repeated punctuation (e.g. consecutive periods or commas)
+    - Preserve '?' and '!' for natural question/prosody intonation
+    - Collapse repeated punctuation (e.g. consecutive periods, question marks, exclamation marks, or commas)
     - Normalize whitespace
-    - Remove duplicate punctuation sequences
     """
     if not text:
         return text
-    
-    # 1. Replace all question marks (?) and exclamation marks (!) with periods (.)
-    processed = text.replace('?', '.').replace('!', '.')
-    
-    # 2. Collapse repeated/duplicate periods (including spaces between them) to a single period
-    processed = re.sub(r'\.[\s\.]*\.', '.', processed)
-    
-    # 3. Collapse repeated/duplicate commas
+
+    # 1. Collapse repeated/duplicate punctuation while preserving '?' and '!'
+    processed = re.sub(r'\.[\s\.]*\.', '.', text)
+    processed = re.sub(r'\?[\s\?]*\?', '?', processed)
+    processed = re.sub(r'![\s!]*!', '!', processed)
+
+    # 2. Collapse repeated/duplicate commas
     processed = re.sub(r',[\s,]*,', ',', processed)
-    
-    # 4. Normalize whitespace: collapse multiple spaces/tabs/newlines to a single space
+
+    # 3. Normalize whitespace: collapse multiple spaces/tabs/newlines to a single space
     processed = re.sub(r'\s+', ' ', processed)
-    
+
     return processed.strip()
 
 SARVAM_REST_URL = "https://api.sarvam.ai/text-to-speech"
@@ -65,7 +63,9 @@ class SarvamTTSService:
         speaker: str = "shubh",
         language: str = "hi-IN",
         output_audio_codec: str = "mp3",
-        pace: float = 1.0
+        pace: float = 1.0,
+        allow_deepgram_fallback: bool = True,
+        timeout_s: float = 30.0,
     ) -> bytes:
         """
         Synthesize text to speech using Sarvam REST API.
@@ -110,12 +110,16 @@ class SarvamTTSService:
                         speaker=speaker,
                         language=language,
                         output_audio_codec=output_audio_codec,
-                        pace=pace
+                        pace=pace,
+                        allow_deepgram_fallback=allow_deepgram_fallback,
+                        timeout_s=timeout_s,
                     )
                     audio_segments.append(segment)
             return b"".join(audio_segments)
 
         if not self.api_key or self.api_key == "your_sarvam_api_key":
+            if not allow_deepgram_fallback:
+                raise RuntimeError("Sarvam API key is not configured")
             logger.warning("Sarvam API key is not configured. Falling back to Deepgram.")
             return await self._fallback_synthesize(text)
 
@@ -148,7 +152,7 @@ class SarvamTTSService:
         start_time = time.time()
         try:
             session = await self._get_session()
-            timeout = aiohttp.ClientTimeout(total=30)
+            timeout = aiohttp.ClientTimeout(total=timeout_s)
             async with session.post(SARVAM_REST_URL, json=payload, headers=headers, timeout=timeout) as resp:
                 if resp.status != 200:
                     error_text = await resp.text()
@@ -193,7 +197,10 @@ class SarvamTTSService:
             from app.services.provider_health_service import log_provider_health_event
             status = "429_rate_limited" if "429" in str(exc) else "failure"
             asyncio.create_task(asyncio.to_thread(log_provider_health_event, "sarvam", "tts", status, latency_ms=latency, error_code="API_ERROR", error_message=str(exc)))
-            logger.error("Sarvam TTS synthesis failed: %s. Falling back to Deepgram.", exc)
+            logger.error("Sarvam TTS synthesis failed: %s.", exc)
+            if not allow_deepgram_fallback:
+                raise
+            logger.warning("Falling back to Deepgram TTS.")
             return await self._fallback_synthesize(text)
 
     async def stream_text_to_speech(

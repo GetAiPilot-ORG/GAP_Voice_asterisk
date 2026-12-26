@@ -14,7 +14,7 @@ export function getApiUrl(): string {
     }
   }
 
-  const envUrl = import.meta.env.VITE_API_URL || import.meta.env.VITE_API_BASE_URL;
+  const envUrl = import.meta.env.VITE_API_URL;
   if (envUrl && envUrl.trim() !== "") {
     return envUrl.replace(/\/$/, "");
   }

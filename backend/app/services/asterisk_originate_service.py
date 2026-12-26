@@ -3,6 +3,7 @@ import shutil
 import tempfile
 import asyncio
 import logging
+import time
 from typing import Optional, Dict, Any
 from pydantic import BaseModel
 
@@ -19,6 +20,7 @@ class OriginateResult(BaseModel):
     channel: str
     call_uuid: str
     masked_number: str
+    originate_outcome: str = "not_sent"  # "sent_accepted" | "not_sent" | "rejected" | "unknown"
     error: Optional[str] = None
     details: Dict[str, Any] = {}
 
@@ -56,6 +58,34 @@ class AsteriskOriginateService:
         return headers
 
     @classmethod
+    async def _read_ami_response(
+        cls,
+        reader: asyncio.StreamReader,
+        action_id: str,
+        timeout: float = 10.0,
+    ) -> Dict[str, str]:
+        """
+        Reads AMI frames until the Response matching action_id arrives, ignoring async Event frames.
+        Raises asyncio.TimeoutError if the deadline expires before a matching Response arrives.
+        """
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise asyncio.TimeoutError(f"Timed out waiting for AMI Response (ActionID={action_id})")
+            block = await cls._read_ami_block(reader, timeout=remaining)
+            if not block:
+                raise RuntimeError(f"AMI connection closed before Response (ActionID={action_id})")
+            if "response" in block:
+                resp_action_id = block.get("actionid")
+                if resp_action_id is None or resp_action_id == action_id:
+                    return block
+                logger.debug(f"[AMI Originate] Ignoring mismatched ActionID response: {resp_action_id}")
+                continue
+            # Ignore unsolicited async events (e.g., Event: FullyBooted)
+            logger.debug(f"[AMI Originate] Ignoring async AMI event: {block.get('event')}")
+
+    @classmethod
     async def originate_via_ami(
         cls,
         dial_number: str,
@@ -79,6 +109,7 @@ class AsteriskOriginateService:
 
         reader = None
         writer = None
+        outcome = "not_sent"
         try:
             # 1. Connect to Asterisk AMI TCP Socket
             reader, writer = await asyncio.wait_for(
@@ -91,8 +122,10 @@ class AsteriskOriginateService:
             logger.debug(f"[AMI Originate] Banner received: {banner.decode(errors='ignore').strip()}")
 
             # 3. Authenticate with AMI
+            login_action_id = f"login-{call_uuid}"
             login_cmd = (
                 f"Action: Login\r\n"
+                f"ActionID: {login_action_id}\r\n"
                 f"Username: {settings.asterisk_ami_user}\r\n"
                 f"Secret: {settings.asterisk_ami_secret}\r\n"
                 f"\r\n"
@@ -100,15 +133,17 @@ class AsteriskOriginateService:
             writer.write(login_cmd.encode("utf-8"))
             await writer.drain()
 
-            login_resp = await cls._read_ami_block(reader, timeout=timeout)
+            login_resp = await cls._read_ami_response(reader, action_id=login_action_id, timeout=timeout)
             if login_resp.get("response", "").lower() != "success":
                 err_msg = login_resp.get("message", "AMI Authentication Failed")
                 raise RuntimeError(f"AMI Login rejected: {err_msg}")
 
             # 4. Transmit Originate Action
             # Injects verified PAI and RPID headers directly on the newly created PJSIP channel
+            orig_action_id = f"orig-{call_uuid}"
             orig_cmd = (
                 f"Action: Originate\r\n"
+                f"ActionID: {orig_action_id}\r\n"
                 f"Channel: {channel}\r\n"
                 f"Context: {context}\r\n"
                 f"Exten: {call_uuid}\r\n"
@@ -122,12 +157,15 @@ class AsteriskOriginateService:
             )
             writer.write(orig_cmd.encode("utf-8"))
             await writer.drain()
+            outcome = "unknown"
 
-            orig_resp = await cls._read_ami_block(reader, timeout=timeout)
+            orig_resp = await cls._read_ami_response(reader, action_id=orig_action_id, timeout=timeout)
             resp_status = orig_resp.get("response", "").lower()
             if resp_status != "success":
+                outcome = "rejected"
                 err_msg = orig_resp.get("message", f"AMI Originate rejected: {orig_resp}")
                 raise RuntimeError(f"AMI Originate failure: {err_msg}")
+            outcome = "sent_accepted"
 
             # 5. Logoff cleanly
             try:
@@ -146,17 +184,19 @@ class AsteriskOriginateService:
                 channel=channel,
                 call_uuid=call_uuid,
                 masked_number=masked,
+                originate_outcome=outcome,
                 details=orig_resp,
             )
 
         except Exception as e:
-            logger.warning(f"[AMI Originate] Failed for {call_uuid}: {e}")
+            logger.warning(f"[AMI Originate] Failed for {call_uuid} (outcome={outcome}): {e}")
             return OriginateResult(
                 success=False,
                 mode_used="ami",
                 channel=channel,
                 call_uuid=call_uuid,
                 masked_number=masked,
+                originate_outcome=outcome,
                 error=str(e),
             )
         finally:
@@ -199,6 +239,7 @@ class AsteriskOriginateService:
             f"MaxRetries: 0\n"
             f"RetryTime: 60\n"
             f"WaitTime: {timeout_seconds}\n"
+            f"Set: CALL_UUID={call_uuid}\n"
             f"Set: CALLERID(pres)=allowed\n"
             f"Set: PJSIP_HEADER(add,P-Asserted-Identity)=<sip:{caller_id}@{carrier_domain}>\n"
             f"Set: PJSIP_HEADER(add,Remote-Party-ID)=<sip:{caller_id}@{carrier_domain}>;party=calling;privacy=off;screen=no\n"
@@ -310,7 +351,13 @@ class AsteriskOriginateService:
             )
             if res.success:
                 return res
-            logger.warning(f"[Originate Dispatch] AMI failed ({res.error}). Falling back to Callfile mode.")
+            if res.originate_outcome not in ("not_sent", "rejected"):
+                logger.warning(
+                    f"[Originate Dispatch] AMI outcome is '{res.originate_outcome}' ({res.error}); "
+                    f"NOT falling back to Callfile to avoid double-dialing."
+                )
+                return res
+            logger.warning(f"[Originate Dispatch] AMI failed ({res.originate_outcome}: {res.error}). Falling back to Callfile mode.")
             # Fallback to Callfile
             chosen_mode = "callfile"
 

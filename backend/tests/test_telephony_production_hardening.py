@@ -223,9 +223,132 @@ def test_dialplan_hangup_isolation():
     assert "[${LEN(${CALL_UUID})} = 36]" in content
     assert "same => n,AudioSocket(${CALL_UUID},127.0.0.1:${AUDIOSOCKET_PORT})" in content
 
-    # 4. Outbound native audio diagnostic context must exist for TEST B
-    assert "[outbound-test-playback]" in content
-    assert "Playback(hello-world)" in content
+    # 4. Production outbound answered, spool 'failed' guard, & hangup handler contexts must exist
+    assert "[outbound-ai-answered]" in content
+    assert "exten => failed,1," in content
+    assert "[call-hangup-handler]" in content
+    assert "[outbound-test-playback]" not in content
+
+
+@pytest.mark.asyncio
+async def test_ami_originate_ignores_fully_booted_event_and_matches_action_id():
+    import asyncio
+    from unittest.mock import patch
+    from app.services.asterisk_originate_service import AsteriskOriginateService
+
+    async def _handle_ami(reader, writer):
+        writer.write(b"Asterisk Call Manager/5.0.4\r\n")
+        await writer.drain()
+        # Read Login block
+        login_lines = []
+        while True:
+            ln = await reader.readline()
+            if ln in (b"\r\n", b"\n", b""):
+                break
+            login_lines.append(ln.decode())
+        login_aid = next((l.split(":", 1)[1].strip() for l in login_lines if l.lower().startswith("actionid:")), "")
+        writer.write(f"Response: Success\r\nActionID: {login_aid}\r\nMessage: Authentication accepted\r\n\r\n".encode())
+        await writer.drain()
+
+        # Read Originate block
+        orig_lines = []
+        while True:
+            ln = await reader.readline()
+            if ln in (b"\r\n", b"\n", b""):
+                break
+            orig_lines.append(ln.decode())
+        orig_aid = next((l.split(":", 1)[1].strip() for l in orig_lines if l.lower().startswith("actionid:")), "")
+
+        # Send unsolicited FullyBooted event BEFORE the matching Originate Response
+        writer.write(b"Event: FullyBooted\r\nPrivilege: system,all\r\nStatus: Fully Booted\r\n\r\n")
+        writer.write(f"Response: Success\r\nActionID: {orig_aid}\r\nMessage: Originate successfully queued\r\n\r\n".encode())
+        await writer.drain()
+        writer.close()
+
+    server = await asyncio.start_server(_handle_ami, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    try:
+        with patch("app.services.asterisk_originate_service.settings") as mock_settings:
+            mock_settings.asterisk_ami_host = "127.0.0.1"
+            mock_settings.asterisk_ami_port = port
+            mock_settings.asterisk_ami_user = "voicepilot"
+            mock_settings.asterisk_ami_secret = "secret"
+            res = await AsteriskOriginateService.originate_via_ami(
+                dial_number="+919343418163",
+                call_uuid="11111111-1111-1111-1111-111111111111",
+                caller_id="911168140253",
+                trunk_id="10ca861d-d002-4f52-8b2a-fbefea08a6de",
+                carrier_domain="cpbx.24ithub.com",
+                timeout=2.0,
+            )
+        assert res.success is True
+        assert res.mode_used == "ami"
+        assert res.details.get("response") == "Success"
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_ami_timeout_after_sending_does_not_fall_back_to_callfile():
+    import asyncio
+    from unittest.mock import patch, AsyncMock
+    from app.services.asterisk_originate_service import AsteriskOriginateService
+
+    async def _handle_ami_hang_after_originate(reader, writer):
+        writer.write(b"Asterisk Call Manager/5.0.4\r\n")
+        await writer.drain()
+        # Login
+        login_lines = []
+        while True:
+            ln = await reader.readline()
+            if ln in (b"\r\n", b"\n", b""):
+                break
+            login_lines.append(ln.decode())
+        login_aid = next((l.split(":", 1)[1].strip() for l in login_lines if l.lower().startswith("actionid:")), "")
+        writer.write(f"Response: Success\r\nActionID: {login_aid}\r\nMessage: Authentication accepted\r\n\r\n".encode())
+        await writer.drain()
+        # Read Originate then intentionally stall (no Response sent)
+        while True:
+            ln = await reader.readline()
+            if ln in (b"\r\n", b"\n", b""):
+                break
+        await asyncio.sleep(1.0)
+        writer.close()
+
+    server = await asyncio.start_server(_handle_ami_hang_after_originate, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    try:
+        with patch("app.services.asterisk_originate_service.settings") as mock_settings, \
+             patch.object(AsteriskOriginateService, "originate_via_callfile", new_callable=AsyncMock) as mock_cf:
+            mock_settings.asterisk_ami_host = "127.0.0.1"
+            mock_settings.asterisk_ami_port = port
+            mock_settings.asterisk_ami_user = "voicepilot"
+            mock_settings.asterisk_ami_secret = "secret"
+            mock_settings.outbound_originate_mode = "ami"
+
+            # Patch timeout to 0.2s for fast test
+            orig_ami = AsteriskOriginateService.originate_via_ami
+            async def _short_timeout(*args, **kwargs):
+                kwargs["timeout"] = 0.2
+                return await orig_ami(*args, **kwargs)
+
+            with patch.object(AsteriskOriginateService, "originate_via_ami", side_effect=_short_timeout):
+                res = await AsteriskOriginateService.originate_call(
+                    dial_number="+919343418163",
+                    call_uuid="22222222-2222-2222-2222-222222222222",
+                    caller_id="911168140253",
+                    trunk_id="10ca861d-d002-4f52-8b2a-fbefea08a6de",
+                    carrier_domain="cpbx.24ithub.com",
+                    mode="ami",
+                )
+
+            assert res.success is False
+            assert res.originate_outcome == "unknown"
+            mock_cf.assert_not_awaited()
+    finally:
+        server.close()
+        await server.wait_closed()
 
 
 def test_audiosocket_protocol_framing():

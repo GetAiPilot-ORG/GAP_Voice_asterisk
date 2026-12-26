@@ -23,9 +23,7 @@ dist-ssr/
 
 # Environment Variables
 .env
-.env.*
 !.env.example
-.env.local
 *.local
 
 # Python
@@ -56,7 +54,6 @@ share/python-wheels/
 MANIFEST
 
 # Editor/OS
-.vscode/
 !.vscode/extensions.json
 .idea/
 .DS_Store
@@ -84,4 +81,5 @@ connect.lock
 !frontend/src/lib/
 
 # Custom AI/Editor Skills lockfile
-skills-lock.json
+skills-lock.json
+config.bat

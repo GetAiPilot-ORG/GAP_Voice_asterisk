@@ -223,8 +223,9 @@ def test_dialplan_hangup_isolation():
     assert "[${LEN(${CALL_UUID})} = 36]" in content
     assert "same => n,AudioSocket(${CALL_UUID},127.0.0.1:${AUDIOSOCKET_PORT})" in content
 
-    # 4. Production outbound answered & hangup handler contexts must exist (diagnostic context removed)
+    # 4. Production outbound answered, spool 'failed' guard, & hangup handler contexts must exist
     assert "[outbound-ai-answered]" in content
+    assert "exten => failed,1," in content
     assert "[call-hangup-handler]" in content
     assert "[outbound-test-playback]" not in content
 

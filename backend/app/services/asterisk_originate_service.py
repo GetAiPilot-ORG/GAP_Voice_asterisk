@@ -239,6 +239,7 @@ class AsteriskOriginateService:
             f"MaxRetries: 0\n"
             f"RetryTime: 60\n"
             f"WaitTime: {timeout_seconds}\n"
+            f"Set: CALL_UUID={call_uuid}\n"
             f"Set: CALLERID(pres)=allowed\n"
             f"Set: PJSIP_HEADER(add,P-Asserted-Identity)=<sip:{caller_id}@{carrier_domain}>\n"
             f"Set: PJSIP_HEADER(add,Remote-Party-ID)=<sip:{caller_id}@{carrier_domain}>;party=calling;privacy=off;screen=no\n"

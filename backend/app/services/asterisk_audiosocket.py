@@ -379,6 +379,27 @@ class AsteriskVoiceSession:
 
         self.turn_commit_task = asyncio.create_task(_commit_job())
 
+    def _record_diag_frame_written(self, nbytes: int) -> None:
+        """Record an outgoing AudioSocket PCM frame in per-call media diagnostics."""
+        if not self.diag:
+            return
+        now_mono = time.monotonic()
+        self.diag.audiosocket_frames_written += 1
+        self.diag.audiosocket_bytes_written += nbytes
+        self.diag.last_successful_write_time = now_mono
+        if self.diag.t_first_audiosocket_write_ms is None:
+            self.diag.t_first_audiosocket_write_ms = (now_mono - self.diag.t_start) * 1000
+
+    def _record_diag_tts_chunk(self, nbytes: int) -> None:
+        """Accumulate synthesized TTS / PCM bytes in per-call media diagnostics."""
+        if not self.diag:
+            return
+        self.diag.tts_started = True
+        self.diag.tts_output_bytes += nbytes
+        self.diag.pcm_output_bytes += nbytes
+        if self.diag.t_first_tts_audio_ms is None and nbytes > 0:
+            self.diag.t_first_tts_audio_ms = (time.monotonic() - self.diag.t_start) * 1000
+
     def _record_audio_rms(self, rms: float, now_mono: Optional[float] = None) -> None:
         """Record an incoming frame's RMS and retain the last 2000ms for delayed STT diagnostics."""
         now = now_mono if now_mono is not None else time.monotonic()
@@ -1038,13 +1059,27 @@ class AsteriskVoiceSession:
                     logger.info(f'[TTS Stream] Chunk #{idx} TTFB (first byte): {ttfb_ms}ms')
 
                 bytes_yielded += len(chunk)
+                self._record_diag_tts_chunk(len(chunk))
                 yield chunk
+            if self.diag and bytes_yielded > 0:
+                self.diag.tts_completed = True
+            duration_ms = int((time.time() - start_t) * 1000)
+            logger.info(f'[TTS Stream] Chunk #{idx} completed in {duration_ms}ms (yielded {bytes_yielded} bytes)')
+            diagnostics.record_tts_generation(
+                status='success', provider=routed_provider,
+                duration_ms=duration_ms, output_bytes=bytes_yielded, text=text
+            )
         except Exception as e:
             if routed_provider == 'sarvam':
                 if first_byte_yielded or bytes_yielded > 0:
                     logger.warning(
                         f'[TTS Stream] Sarvam WS failed mid-sentence after {bytes_yielded} bytes ({e}); '
                         f'skipping REST fallback to avoid repeating audio'
+                    )
+                    diagnostics.record_tts_generation(
+                        status='error', provider=routed_provider,
+                        duration_ms=int((time.time() - start_t) * 1000),
+                        output_bytes=bytes_yielded, text=text, error_message=str(e)
                     )
                     raise
                 logger.warning(f'[TTS Stream] Sarvam WS failed ({e}), retrying via Sarvam REST with same voice')
@@ -1060,21 +1095,25 @@ class AsteriskVoiceSession:
                                 self.t_tts_first_byte_mono = time.monotonic()
                             logger.info(f'[TTS Stream] Chunk #{idx} Sarvam REST fallback TTFB: {ttfb_ms}ms')
                         bytes_yielded += len(rest_pcm)
+                        self._record_diag_tts_chunk(len(rest_pcm))
+                        if self.diag:
+                            self.diag.tts_completed = True
                         yield rest_pcm
+                        duration_ms = int((time.time() - start_t) * 1000)
+                        diagnostics.record_tts_generation(
+                            status='success', provider=routed_provider,
+                            duration_ms=duration_ms, output_bytes=bytes_yielded, text=text
+                        )
                         return
                     raise RuntimeError("Sarvam REST returned empty PCM")
                 except Exception as rest_err:
                     logger.error(f'[TTS Stream] Sarvam REST fallback also failed: {rest_err}')
+                    diagnostics.record_tts_generation(
+                        status='error', provider=routed_provider,
+                        duration_ms=int((time.time() - start_t) * 1000),
+                        output_bytes=bytes_yielded, text=text, error_message=str(rest_err)
+                    )
                     raise
-            raise
-
-            duration_ms = int((time.time() - start_t) * 1000)
-            logger.info(f'[TTS Stream] Chunk #{idx} completed in {duration_ms}ms (yielded {bytes_yielded} bytes)')
-            diagnostics.record_tts_generation(
-                status='success', provider=routed_provider,
-                duration_ms=duration_ms, output_bytes=bytes_yielded, text=text
-            )
-        except Exception as e:
             logger.error(f'[TTS Stream] Chunk #{idx} error: {e}', exc_info=True)
             diagnostics.record_tts_generation(
                 status='error', provider=routed_provider,
@@ -1148,12 +1187,8 @@ class AsteriskVoiceSession:
 
             ms = int((time.time() - start) * 1000)
             if self.diag:
-                self.diag.tts_started = True
                 self.diag.tts_completed = True
-                self.diag.tts_output_bytes = len(pcm_8k)
-                self.diag.pcm_output_bytes = len(pcm_8k)
-                if self.diag.t_first_tts_audio_ms is None:
-                    self.diag.t_first_tts_audio_ms = (time.monotonic() - self.diag.t_start) * 1000
+                self._record_diag_tts_chunk(len(pcm_8k))
             logger.info(
                 f'[TTS] chunk #{chunk_idx} synthesized in {ms}ms, pcm_8k_bytes={len(pcm_8k)}, '
                 f'rate=8000, mono=True, sample_width=2'
@@ -1416,6 +1451,7 @@ class AsteriskVoiceSession:
                         packet = bytes([0x10]) + len(chunk).to_bytes(2, 'big') + chunk
                         async with self._writer_lock:
                             self.writer.write(packet)
+                            self._record_diag_frame_written(len(chunk))
                             if frame_count % 10 == 0 or offset >= pcm_bytes:
                                 try:
                                     await self.writer.drain()
@@ -1728,6 +1764,7 @@ class AsteriskVoiceSession:
                                         packet = bytes([0x10]) + len(chunk).to_bytes(2, "big") + chunk
                                         async with self._writer_lock:
                                             self.writer.write(packet)
+                                            self._record_diag_frame_written(len(chunk))
                                             await self.writer.drain()
                                 logger.info(f"[Pipeline] Playback complete for call {self.call_uuid}")
                                 break
@@ -1784,6 +1821,7 @@ class AsteriskVoiceSession:
                         packet = bytes([0x10]) + len(chunk).to_bytes(2, "big") + chunk
                         async with self._writer_lock:
                             self.writer.write(packet)
+                            self._record_diag_frame_written(len(chunk))
 
                         frame_count += 1
                         if frame_count % 10 == 0:

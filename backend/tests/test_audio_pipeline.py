@@ -838,6 +838,49 @@ async def test_end_call_intent_graceful_hangup_and_cancel_on_speech():
     assert session.diag.session_cleanup_reason == "agent_goodbye"
 
 
+@pytest.mark.asyncio
+async def test_streaming_response_audio_updates_media_diagnostics():
+    from unittest.mock import AsyncMock, MagicMock
+    from app.services.asterisk_audiosocket import AsteriskVoiceSession
+
+    writer = MagicMock()
+    writer.is_closing.return_value = False
+    writer.write = MagicMock()
+    writer.drain = AsyncMock()
+
+    session = AsteriskVoiceSession(
+        call_uuid="00000000-0000-0000-0000-000000000048",
+        reader=MagicMock(),
+        writer=writer,
+        context={},
+    )
+
+    async def _fake_llm_stream(*args, **kwargs):
+        yield "Ji haan, bata deti hoon."
+
+    async def _fake_stream_tts(text: str, idx: int):
+        chunk = b"\x02\x00" * 200  # 400 bytes -> 1 full 320B frame + 80B padded tail frame
+        session._record_diag_tts_chunk(len(chunk))
+        session.diag.tts_completed = True
+        yield chunk
+
+    session.llm_service.generate_stream = _fake_llm_stream
+    session._stream_tts_pcm_8k = _fake_stream_tts
+
+    await session.run_llm_tts_pipeline("details batao")
+
+    summary = session.diag.dump_summary()
+    assert summary["tts_started"] is True
+    assert summary["tts_completed"] is True
+    assert summary["tts_output_bytes"] == 400
+    assert summary["pcm_output_bytes"] == 400
+    assert summary["frames_written"] == 2
+    assert summary["bytes_written"] == 640
+    assert summary["timing_first_write_ms"] is not None
+    assert summary["timing_first_tts_audio_ms"] is not None
+
+
+
 
 
 

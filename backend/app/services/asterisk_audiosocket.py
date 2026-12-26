@@ -86,6 +86,7 @@ def format_packet(msg_type: int, payload: bytes) -> bytes:
 _CHUNKER_PROTECTED_WORDS = {
     "hai", "hoon", "ka", "ki", "ke", "ko", "se", "aur", "lekin", "because",
     "that", "to", "of", "raha", "rahi", "kyunki",
+    "sakti", "sakta", "sakte", "karti", "karta", "kar", "bata", "chahiye",
 }
 _CHUNKER_LOOKAHEAD_WORDS = 3
 
@@ -149,6 +150,38 @@ def pop_ready_speech_chunk(words_list: list[str], is_first: bool) -> Optional[st
         return chunk_text
 
     return None
+
+
+def pop_first_chunk_on_timeout(words_list: list[str], force: bool = False) -> Optional[str]:
+    """
+    Releases a safe prefix on first-chunk timeout without chopping right before
+    the final 1-2 words (e.g. 'bata sakti / ho?').
+    Prefers a pause punctuation boundary; otherwise requires >= 8 words and a
+    non-protected trailing word unless force=True.
+    """
+    num_words = len(words_list)
+    if num_words == 0:
+        return None
+
+    if _ends_with_sentence_punc(words_list[-1]) and num_words >= 4:
+        chunk_text = ' '.join(words_list)
+        words_list.clear()
+        return chunk_text
+
+    # Prefer splitting at an internal pause punctuation (, ; :) if >= min words
+    for idx in range(voice_cfg.TTS_CHUNK_FIRST_WORD_MIN - 1, num_words - 1):
+        if _ends_with_pause_punc(words_list[idx]) and not _is_protected_chunk_word(words_list[idx]):
+            chunk_text = ' '.join(words_list[:idx + 1])
+            del words_list[:idx + 1]
+            return chunk_text
+
+    if not force:
+        if num_words < 8 or _is_protected_chunk_word(words_list[-1]):
+            return None
+
+    chunk_text = ' '.join(words_list)
+    words_list.clear()
+    return chunk_text
 
 
 def _pad_pcm_frame_320(chunk: bytes) -> bytes:
@@ -1338,14 +1371,16 @@ class AsteriskVoiceSession:
                     token_buffer = ""
                     sentence_idx = 0
                     first_token_arrival = None
+                    timeout_extensions = 0
 
                     try:
                         while True:
-                            # Apply TTS_CHUNK_TIMEOUT_MS (300ms) for the FIRST chunk only
+                            # Apply TTS_CHUNK_TIMEOUT_MS for the FIRST chunk only
                             timeout = None
                             if is_first_chunk and first_token_arrival and len(words_list) >= 3:
                                 elapsed_since_first = time.time() - first_token_arrival
-                                remaining = (voice_cfg.TTS_CHUNK_TIMEOUT_MS / 1000.0) - elapsed_since_first
+                                target_s = (voice_cfg.TTS_CHUNK_TIMEOUT_MS / 1000.0) + (timeout_extensions * 0.15)
+                                remaining = target_s - elapsed_since_first
                                 timeout = max(0.01, remaining)
 
                             try:
@@ -1354,17 +1389,20 @@ class AsteriskVoiceSession:
                                 else:
                                     token = await token_queue.get()
                             except asyncio.TimeoutError:
-                                # Timeout triggered for first chunk: force release buffered words
+                                # Timeout triggered for first chunk: avoid splitting mid-phrase (e.g. "bata sakti / ho?")
                                 if words_list and is_first_chunk:
-                                    chunk_text = ' '.join(words_list)
-                                    if not first_sentence_ready_time:
-                                        first_sentence_ready_time = time.time()
-                                    logger.info(f"[Pipeline] First chunk timeout release ({len(words_list)} words): '{chunk_text}'")
-                                    await sentence_queue.put((sentence_idx, chunk_text))
-                                    max_built_idx = sentence_idx
-                                    sentence_idx += 1
-                                    words_list = []
-                                    is_first_chunk = False
+                                    force_release = timeout_extensions >= 2
+                                    chunk_text = pop_first_chunk_on_timeout(words_list, force=force_release)
+                                    if chunk_text:
+                                        if not first_sentence_ready_time:
+                                            first_sentence_ready_time = time.time()
+                                        logger.info(f"[Pipeline] First chunk timeout release ({len(chunk_text.split())} words): '{chunk_text}'")
+                                        await sentence_queue.put((sentence_idx, chunk_text))
+                                        max_built_idx = sentence_idx
+                                        sentence_idx += 1
+                                        is_first_chunk = False
+                                    else:
+                                        timeout_extensions += 1
                                 continue
 
                             if token is None:

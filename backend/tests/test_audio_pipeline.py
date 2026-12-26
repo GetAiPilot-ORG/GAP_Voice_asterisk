@@ -461,3 +461,17 @@ def test_tts_sanitizer_preserves_leading_numbers():
     assert sanitize_text_for_tts("20 minutes ka free demo milta hai.") == "20 minutes ka free demo milta hai."
     assert sanitize_text_for_tts("10,000 rupees plan") == "10,000 rupees plan"
     assert sanitize_text_for_tts("1. Website\n2. Ads\n- SEO") == "Website Ads SEO"
+
+
+def test_first_chunk_timeout_does_not_split_bata_sakti_ho():
+    from app.services.asterisk_audiosocket import pop_first_chunk_on_timeout, pop_ready_speech_chunk
+
+    # Simulate timeout firing right when "sakti" is buffered before "ho?" arrives
+    words = "Kya aap mujhe website ke baare mein bata sakti".split()
+    assert pop_first_chunk_on_timeout(words, force=False) is None
+    assert words[-1] == "sakti"
+
+    # Once "ho?" arrives, the complete sentence releases together
+    words.append("ho?")
+    assert pop_ready_speech_chunk(words, is_first=True) == "Kya aap mujhe website ke baare mein bata sakti ho?"
+    assert words == []

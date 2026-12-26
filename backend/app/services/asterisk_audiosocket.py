@@ -1805,6 +1805,13 @@ class AsteriskVoiceSession:
                         self.turn_commit_task = None
                         logger.info(f"[TurnSM] Speech started, cancelled pending commit timer")
                     self.turn_state = 'LISTENING'
+                    if not self.is_speaking() and self.accumulated_transcript.strip():
+                        rearm_wait = voice_cfg.TURN_COMMIT_SAFETY_NET_MS / 1000.0
+                        logger.info(
+                            f"[TurnSM] Re-arming commit in {int(rearm_wait*1000)}ms for buffered acc "
+                            f"in case no new words arrive"
+                        )
+                        self._schedule_commit(rearm_wait, commit_path="speech_started_rearm")
                     continue
 
                 elif event_type in (EVT_INTERIM, EVT_FINAL, EVT_SPEECH_FINAL):
@@ -1923,10 +1930,10 @@ class AsteriskVoiceSession:
                             logger.info(f"[TurnSM] EVT_FINAL received, scheduling safety net commit in {int(safety_wait*1000)}ms")
                             self._schedule_commit(safety_wait, commit_path="safety_net_final")
 
-                    elif event_type == EVT_UTTERANCE_END:
-                        if self.accumulated_transcript.strip():
-                            logger.info("[TurnSM] EVT_UTTERANCE_END with non-empty accumulator -> immediate commit")
-                            self._schedule_commit(0.0, commit_path="utterance_end")
+                elif event_type == EVT_UTTERANCE_END:
+                    if not self.is_speaking() and self.accumulated_transcript.strip():
+                        logger.info("[TurnSM] EVT_UTTERANCE_END with non-empty accumulator -> immediate commit")
+                        self._schedule_commit(0.0, commit_path="utterance_end")
 
                 elif event_type == EVT_ERROR:
                     logger.error(f'[STT error] {payload}')

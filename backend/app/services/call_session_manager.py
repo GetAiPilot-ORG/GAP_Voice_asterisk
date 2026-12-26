@@ -164,37 +164,37 @@ class CallSessionManager:
             except Exception as e:
                 logger.error(f"[CallSessionManager] DB status update error for {call_uuid}: {e}")
 
+        self._dispatch_bg(_update)
+        return True
+
+    @staticmethod
+    def _dispatch_bg(fn) -> None:
+        """Run a sync helper off the asyncio event loop when a loop is running."""
         try:
             loop = asyncio.get_running_loop()
-            loop.create_task(asyncio.to_thread(_update))
+            loop.create_task(asyncio.to_thread(fn))
         except RuntimeError:
             import threading
-            threading.Thread(target=_update, daemon=True).start()
-        return True
+            threading.Thread(target=fn, daemon=True).start()
 
     def end_call(self, identifier: str, reason: str = "hangup") -> bool:
         call_uuid = self.resolve_call_uuid(identifier) or identifier
         context = self.active_calls.get(call_uuid)
         if not context:
-            # Still attempt to release from Redis even if context was cleaned up
-            try:
-                from app.services.call_admission_control import release_call_reservation
-                release_call_reservation(call_uuid)
-            except Exception:
-                pass
+            # Still attempt to release reservation off the event loop even if context was cleaned up
+            def _release_only():
+                try:
+                    from app.services.call_admission_control import release_call_reservation
+                    release_call_reservation(call_uuid)
+                except Exception:
+                    pass
+            self._dispatch_bg(_release_only)
             return False
 
         # Idempotency check: avoid duplicate finalization, billing calculation, or counter updates
         if context.get("status") == "completed":
             logger.info(f"[CallSessionManager] Call {call_uuid} is already finalized (status=completed). Skipping duplicate end_call.")
             return True
-
-        # Release Redis slot
-        try:
-            from app.services.call_admission_control import release_call_reservation
-            release_call_reservation(call_uuid)
-        except Exception as e:
-            logger.error(f"[CallSessionManager] Failed to release call reservation: {e}")
 
         context["status"] = "completed"
         context["ended_at"] = datetime.now(timezone.utc).isoformat()
@@ -237,6 +237,12 @@ class CallSessionManager:
 
         def _update():
             try:
+                from app.services.call_admission_control import release_call_reservation
+                try:
+                    release_call_reservation(call_uuid)
+                except Exception as rel_err:
+                    logger.error(f"[CallSessionManager] Failed to release call reservation: {rel_err}")
+
                 # Map terminal call status accurately
                 terminal_status = "completed"
                 if reason in ("no_answer", "busy", "user_busy"):
@@ -254,21 +260,40 @@ class CallSessionManager:
                     "estimated_cost": estimated_cost
                 }).eq("call_uuid", call_uuid).execute()
 
-                # Save cost breakdown in call_usage table
+                # Save cost breakdown in call_usage table using valid schema columns
                 if cost_data:
-                    cost_data["call_id"] = call_uuid
-                    cost_data["cost_status"] = "final"
-                    cost_data["cost_finalized_at"] = datetime.now(timezone.utc).isoformat()
+                    stt_sec = float(cost_data.get("stt_audio_seconds") or duration or 0.0)
+                    usage_payload = {
+                        "call_id": call_uuid,
+                        "workspace_id": context.get("workspace_id"),
+                        "agent_id": context.get("agent_id"),
+                        "duration_seconds": int(cost_data.get("duration_seconds") or duration or 0),
+                        "stt_minutes": round(stt_sec / 60.0, 4),
+                        "stt_cost_inr": cost_data.get("stt_cost_inr", 0.0),
+                        "tts_characters": int(cost_data.get("tts_characters") or 0),
+                        "tts_cost_inr": cost_data.get("tts_cost_inr", 0.0),
+                        "llm_input_tokens": int(cost_data.get("llm_input_tokens") or 0),
+                        "llm_output_tokens": int(cost_data.get("llm_output_tokens") or 0),
+                        "llm_cost_inr": cost_data.get("llm_cost_inr", 0.0),
+                        "telephony_cost_inr": cost_data.get("telephony_cost_inr", 0.0),
+                        "total_cost_inr": cost_data.get("total_cost_inr", 0.0),
+                        "cost_status": "final",
+                        "cost_finalized_at": datetime.now(timezone.utc).isoformat(),
+                    }
                     try:
-                        db.table("call_usage").upsert(cost_data, on_conflict="call_id").execute()
+                        db.table("call_usage").upsert(usage_payload, on_conflict="call_id").execute()
                     except Exception as usage_err:
-                        # Fallback if credits_used is not in the call_usage schema cache
-                        if "credits_used" in cost_data:
-                            safe_cost_data = {k: v for k, v in cost_data.items() if k != "credits_used"}
-                            try:
-                                db.table("call_usage").upsert(safe_cost_data, on_conflict="call_id").execute()
-                            except Exception:
-                                pass
+                        err_body = getattr(usage_err, "message", None) or str(usage_err)
+                        logger.warning(f"[CallSessionManager] call_usage upsert failed for {call_uuid}: {err_body}")
+                        # Fallback if call_id lacks a UNIQUE constraint in call_usage
+                        try:
+                            existing_u = db.table("call_usage").select("id").eq("call_id", call_uuid).limit(1).execute()
+                            if existing_u.data:
+                                db.table("call_usage").update(usage_payload).eq("id", existing_u.data[0]["id"]).execute()
+                            else:
+                                db.table("call_usage").insert(usage_payload).execute()
+                        except Exception as fallback_err:
+                            logger.error(f"[CallSessionManager] call_usage fallback failed for {call_uuid}: {fallback_err}")
 
                 # Update workspace monthly usage counter
                 workspace_id = context.get("workspace_id")
@@ -303,12 +328,7 @@ class CallSessionManager:
             except Exception as e:
                 logger.error(f"[CallSessionManager] DB update error on end_call {call_uuid}: {e}")
 
-        try:
-            loop = asyncio.get_running_loop()
-            loop.create_task(asyncio.to_thread(_update))
-        except RuntimeError:
-            import threading
-            threading.Thread(target=_update, daemon=True).start()
+        self._dispatch_bg(_update)
         return True
 
     def register_cleanup_callback(self, call_uuid: str, callback: Callable[[str], None]) -> None:

@@ -379,6 +379,96 @@ class AsteriskVoiceSession:
 
         self.turn_commit_task = asyncio.create_task(_commit_job())
 
+    @staticmethod
+    def _normalize_for_dedupe(text: str) -> str:
+        return re.sub(r'\s+', ' ', (text or "").strip().lower())
+
+    @classmethod
+    def _combine_acc_and_interim(cls, acc: str, interim: str) -> str:
+        acc_clean = (acc or "").strip()
+        int_clean = (interim or "").strip()
+        if not acc_clean:
+            return int_clean
+        if not int_clean:
+            return acc_clean
+        if int_clean.lower().startswith(acc_clean.lower()):
+            return int_clean
+        return f"{acc_clean} {int_clean}"
+
+    def _cancel_interim_commit(self, clear_text: bool = True) -> None:
+        if self._interim_commit_task and not self._interim_commit_task.done():
+            self._interim_commit_task.cancel()
+        self._interim_commit_task = None
+        if clear_text:
+            self._pending_interim_text = ""
+
+    def _schedule_interim_commit(self, wait_s: Optional[float] = None) -> None:
+        """Restart the fallback timer for the latest interim text."""
+        self._cancel_interim_commit(clear_text=False)
+        delay_s = voice_cfg.TURN_COMMIT_INTERIM_FALLBACK_MS / 1000.0 if wait_s is None else wait_s
+
+        async def _interim_commit_job():
+            try:
+                if delay_s > 0:
+                    await asyncio.sleep(delay_s)
+                if self.is_speaking():
+                    logger.debug("[TurnSM] Skipping interim_fallback commit because agent is speaking")
+                    return
+                interim_text = self._pending_interim_text.strip()
+                if not interim_text:
+                    return
+                text = self._combine_acc_and_interim(self.accumulated_transcript, interim_text)
+                if not text:
+                    return
+                # Cancel any competing commit timer and clear buffers before awaiting
+                if self.turn_commit_task and not self.turn_commit_task.done():
+                    self.turn_commit_task.cancel()
+                    self.turn_commit_task = None
+                self._pending_interim_text = ""
+                self.accumulated_transcript = ""
+                self.first_final_time = 0.0
+                self.turn_state = 'COMMITTED'
+                self.turn_commit_timestamp = time.time()
+                self.t_commit_mono = time.monotonic()
+                self.last_commit_path = "interim_fallback"
+                self._last_interim_committed_text = self._normalize_for_dedupe(text)
+                self._last_interim_committed_mono = self.t_commit_mono
+                logger.info(
+                    f"[TurnSM] Turn COMMITTED via interim_fallback (after {int(delay_s*1000)}ms wait): '{text}'"
+                )
+                await self.cancel_llm_tts()
+                self.llm_tts_task = asyncio.create_task(
+                    self.run_llm_tts_pipeline(text)
+                )
+            except asyncio.CancelledError:
+                pass
+            except Exception as e:
+                logger.error(f"[TurnSM] Error in _interim_commit_job: {e}", exc_info=True)
+
+        self._interim_commit_task = asyncio.create_task(_interim_commit_job())
+
+    def _is_duplicate_of_interim_commit(self, clean_text: str, window_s: float = 5.0) -> bool:
+        """Return True if a late final/speech_final matches a recent interim_fallback commit."""
+        if not self._last_interim_committed_text or self._last_interim_committed_mono <= 0.0:
+            return False
+        if (time.monotonic() - self._last_interim_committed_mono) > window_s:
+            self._last_interim_committed_text = ""
+            self._last_interim_committed_mono = 0.0
+            return False
+        cand = self._normalize_for_dedupe(clean_text)
+        last = self._last_interim_committed_text
+        if not cand:
+            return False
+        if cand == last or last.startswith(cand):
+            return True
+        # Handle late final extending only the final character(s) of the same utterance (e.g. "bata" -> "batao")
+        cand_words = cand.split()
+        last_words = last.split()
+        if len(cand_words) == len(last_words) and cand_words[:-1] == last_words[:-1]:
+            if cand_words[-1].startswith(last_words[-1]) or last_words[-1].startswith(cand_words[-1]):
+                return True
+        return False
+
     def _record_diag_frame_written(self, nbytes: int) -> None:
         """Record an outgoing AudioSocket PCM frame in per-call media diagnostics."""
         if not self.diag:
@@ -588,6 +678,10 @@ class AsteriskVoiceSession:
         self.turn_state = 'LISTENING'    # State machine: LISTENING -> POSSIBLE_END -> COMMITTED
         self.accumulated_transcript = ""
         self.turn_commit_task = None
+        self._pending_interim_text = ""
+        self._interim_commit_task = None
+        self._last_interim_committed_text = ""
+        self._last_interim_committed_mono = 0.0
         self.first_final_time = 0.0
         self.turn_commit_timestamp = 0.0
         self.t_speech_final = 0.0
@@ -2160,8 +2254,13 @@ class AsteriskVoiceSession:
                             self.turn_commit_task = None
                             logger.info(f"[TurnSM] User speech resumed during pause, commit cancelled. Interim: '{transcript}'")
                         self.turn_state = 'LISTENING'
+                        self._pending_interim_text = clean_text
+                        self._schedule_interim_commit()
 
                     elif event_type in (EVT_SPEECH_FINAL, EVT_FINAL):
+                        # Any real final supersedes the pending interim fallback timer
+                        self._cancel_interim_commit(clear_text=True)
+
                         if event_type == EVT_SPEECH_FINAL:
                             self.t_speech_final = time.time()
                             self.t_speech_final_mono = time.monotonic()
@@ -2172,6 +2271,17 @@ class AsteriskVoiceSession:
                                 logger.info("[TurnSM] Empty transcript on SPEECH_FINAL with non-empty accumulator -> immediate commit")
                                 self._schedule_commit(0.0, commit_path="speech_final_empty_acc")
                             continue
+
+                        # Suppress duplicate late final/speech_final for text already committed by interim_fallback
+                        if not self.accumulated_transcript.strip() and self._is_duplicate_of_interim_commit(clean_text):
+                            logger.info(
+                                f"[TurnSM] Suppressing duplicate late {event_type} after interim_fallback commit: '{clean_text}'"
+                            )
+                            continue
+                        if self._last_interim_committed_text and not self.accumulated_transcript.strip():
+                            # Genuinely different utterance arrived -> clear interim dedupe state
+                            self._last_interim_committed_text = ""
+                            self._last_interim_committed_mono = 0.0
 
                         self.turn_state = 'POSSIBLE_END'
                         if self.accumulated_transcript:
@@ -2320,6 +2430,7 @@ class AsteriskVoiceSession:
         """
         logger.info(f'[AsteriskVoiceSession] Performing cleanup for call {self.call_uuid}')
         self._cancel_pending_hangup(reason="cleanup")
+        self._cancel_interim_commit(clear_text=True)
         self._disarm_silence_watchdog()
         if self.stt_task and not self.stt_task.done():
             self.stt_task.cancel()

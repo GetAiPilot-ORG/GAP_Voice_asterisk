@@ -930,6 +930,127 @@ def test_resolve_voice_llm_model_override_precedence(monkeypatch):
     assert vc.resolve_voice_llm_model("gpt-4o") == "gpt-4.1-mini"
 
 
+@pytest.mark.asyncio
+async def test_interim_only_commits_once_after_fallback_timeout(monkeypatch):
+    from unittest.mock import MagicMock
+    from app.services import asterisk_audiosocket as mod
+    from app.services.stt_service import EVT_INTERIM
+
+    monkeypatch.setattr(mod.voice_cfg, "TURN_COMMIT_INTERIM_FALLBACK_MS", 80)
+
+    committed = []
+
+    class FakeSTTService:
+        def __init__(self, api_key: str = ""):
+            pass
+
+        async def stream_live(self, **kwargs):
+            yield EVT_INTERIM, {"transcript": "website banwani hai"}
+            await asyncio.sleep(0.16)
+
+    monkeypatch.setattr(mod, "STTService", FakeSTTService)
+
+    session = mod.AsteriskVoiceSession(
+        call_uuid="00000000-0000-0000-0000-000000000051",
+        reader=MagicMock(),
+        writer=MagicMock(),
+        context={},
+    )
+
+    async def fake_pipeline(text: str, is_greeting: bool = False):
+        committed.append((text, session.last_commit_path))
+
+    session.run_llm_tts_pipeline = fake_pipeline
+
+    await session.stt_loop()
+    assert committed == [("website banwani hai", "interim_fallback")]
+    assert session._pending_interim_text == ""
+
+
+@pytest.mark.asyncio
+async def test_interim_then_late_final_does_not_reply_twice(monkeypatch):
+    from unittest.mock import MagicMock
+    from app.services import asterisk_audiosocket as mod
+    from app.services.stt_service import EVT_FINAL, EVT_INTERIM, EVT_SPEECH_FINAL
+
+    monkeypatch.setattr(mod.voice_cfg, "TURN_COMMIT_INTERIM_FALLBACK_MS", 60)
+
+    committed = []
+
+    class FakeSTTService:
+        def __init__(self, api_key: str = ""):
+            pass
+
+        async def stream_live(self, **kwargs):
+            yield EVT_INTERIM, {"transcript": "pricing bata"}
+            await asyncio.sleep(0.12)  # interim_fallback commits here
+            yield EVT_FINAL, {"transcript": "pricing batao"}
+            await asyncio.sleep(0.05)
+            yield EVT_SPEECH_FINAL, {"transcript": "pricing batao"}
+            await asyncio.sleep(0.05)
+
+    monkeypatch.setattr(mod, "STTService", FakeSTTService)
+
+    session = mod.AsteriskVoiceSession(
+        call_uuid="00000000-0000-0000-0000-000000000052",
+        reader=MagicMock(),
+        writer=MagicMock(),
+        context={},
+    )
+
+    async def fake_pipeline(text: str, is_greeting: bool = False):
+        committed.append((text, session.last_commit_path))
+
+    session.run_llm_tts_pipeline = fake_pipeline
+
+    await session.stt_loop()
+    # Both late EVT_FINAL and late EVT_SPEECH_FINAL ("pricing batao") are suppressed
+    assert committed == [("pricing bata", "interim_fallback")]
+
+
+@pytest.mark.asyncio
+async def test_continuing_interims_restart_fallback_timer_and_commit_latest(monkeypatch):
+    from unittest.mock import MagicMock
+    from app.services import asterisk_audiosocket as mod
+    from app.services.stt_service import EVT_INTERIM
+
+    monkeypatch.setattr(mod.voice_cfg, "TURN_COMMIT_INTERIM_FALLBACK_MS", 100)
+
+    committed = []
+
+    class FakeSTTService:
+        def __init__(self, api_key: str = ""):
+            pass
+
+        async def stream_live(self, **kwargs):
+            yield EVT_INTERIM, {"transcript": "mujhe"}
+            await asyncio.sleep(0.05)
+            assert len(committed) == 0
+            yield EVT_INTERIM, {"transcript": "mujhe website"}
+            await asyncio.sleep(0.05)
+            assert len(committed) == 0
+            yield EVT_INTERIM, {"transcript": "mujhe website chahiye"}
+            await asyncio.sleep(0.18)
+
+    monkeypatch.setattr(mod, "STTService", FakeSTTService)
+
+    session = mod.AsteriskVoiceSession(
+        call_uuid="00000000-0000-0000-0000-000000000053",
+        reader=MagicMock(),
+        writer=MagicMock(),
+        context={},
+    )
+
+    async def fake_pipeline(text: str, is_greeting: bool = False):
+        committed.append((text, session.last_commit_path))
+
+    session.run_llm_tts_pipeline = fake_pipeline
+
+    await session.stt_loop()
+    assert committed == [("mujhe website chahiye", "interim_fallback")]
+
+
+
 
 
 

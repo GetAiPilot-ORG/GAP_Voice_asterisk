@@ -839,6 +839,48 @@ async def test_end_call_intent_graceful_hangup_and_cancel_on_speech():
 
 
 @pytest.mark.asyncio
+async def test_graceful_hangup_speech_started_pauses_and_rearms_while_real_words_cancel(caplog):
+    import logging
+    from unittest.mock import MagicMock
+    from app.services.asterisk_audiosocket import AsteriskVoiceSession
+
+    writer = MagicMock()
+    session = AsteriskVoiceSession(
+        call_uuid="aa7acf02-0000-0000-0000-000000000001",
+        reader=MagicMock(),
+        writer=writer,
+        context={},
+    )
+
+    # 1. SpeechStarted alone pauses and then re-arms -> closes writer after grace period
+    with caplog.at_level(logging.INFO):
+        session._schedule_graceful_hangup(grace_s=0.06)
+        await asyncio.sleep(0.02)
+        session._pause_pending_hangup(rearm_wait_s=0.05)
+        await asyncio.sleep(0.03)
+        # Still paused, not closed
+        writer.close.assert_not_called()
+        await asyncio.sleep(0.15)
+        writer.close.assert_called_once()
+        assert any("reason=speech_started" in r.message for r in caplog.records)
+        assert any("re-arming graceful hangup" in r.message for r in caplog.records)
+
+    # 2. SpeechStarted followed by real words cancels with logged reason -> writer NOT closed
+    writer.reset_mock()
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        session._schedule_graceful_hangup(grace_s=0.06)
+        await asyncio.sleep(0.01)
+        session._pause_pending_hangup(rearm_wait_s=0.06)
+        await asyncio.sleep(0.02)
+        session._cancel_pending_hangup(reason="caller_speech:interim:'ek minute ruko'")
+        await asyncio.sleep(0.15)
+        writer.close.assert_not_called()
+        assert any("reason=caller_speech:interim:'ek minute ruko'" in r.message for r in caplog.records)
+
+
+
+@pytest.mark.asyncio
 async def test_streaming_response_audio_updates_media_diagnostics():
     from unittest.mock import AsyncMock, MagicMock
     from app.services.asterisk_audiosocket import AsteriskVoiceSession

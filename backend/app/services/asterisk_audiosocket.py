@@ -461,8 +461,10 @@ class AsteriskVoiceSession:
 
     def _schedule_graceful_hangup(self, grace_s: Optional[float] = None) -> None:
         """Schedule hangup after goodbye audio finishes and caller stays silent for grace_s."""
-        self._cancel_pending_hangup()
+        self._cancel_pending_hangup(reason="reschedule")
         wait_s = voice_cfg.END_CALL_GRACE_PERIOD_S if grace_s is None else grace_s
+        self._pending_hangup_grace_s = wait_s
+        self._pending_hangup_paused = False
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -470,12 +472,65 @@ class AsteriskVoiceSession:
         logger.info(f"[EndCall] Scheduling graceful hangup in {wait_s:.2f}s for call {self.call_uuid}")
         self._pending_hangup_task = loop.create_task(self._graceful_hangup_job(wait_s))
 
-    def _cancel_pending_hangup(self) -> None:
+    def _pause_pending_hangup(self, rearm_wait_s: Optional[float] = None) -> None:
+        """Pause a pending hangup on SpeechStarted; re-arm if no real words arrive."""
+        has_active_task = self._pending_hangup_task is not None and not self._pending_hangup_task.done()
+        if not has_active_task and not self._pending_hangup_paused:
+            return
+        if has_active_task:
+            self._pending_hangup_task.cancel()
+            self._pending_hangup_task = None
+        self._pending_hangup_paused = True
+        if self._hangup_pause_rearm_task and not self._hangup_pause_rearm_task.done():
+            self._hangup_pause_rearm_task.cancel()
+        wait_s = (
+            voice_cfg.TURN_COMMIT_SPEECH_STARTED_REARM_MS / 1000.0
+            if rearm_wait_s is None
+            else rearm_wait_s
+        )
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        logger.info(
+            f"[EndCall] Paused pending graceful hangup (reason=speech_started) for call {self.call_uuid}; "
+            f"re-arming in {wait_s:.2f}s if no real words arrive"
+        )
+        self._hangup_pause_rearm_task = loop.create_task(self._hangup_pause_rearm_job(wait_s))
+
+    async def _hangup_pause_rearm_job(self, wait_s: float) -> None:
+        try:
+            if wait_s > 0:
+                await asyncio.sleep(wait_s)
+            if not self._pending_hangup_paused:
+                return
+            if self.is_speaking() or self.accumulated_transcript.strip():
+                self._cancel_pending_hangup(reason="caller_resumed_during_pause")
+                return
+            logger.info(
+                f"[EndCall] No real words after SpeechStarted pause; re-arming graceful hangup "
+                f"in {self._pending_hangup_grace_s:.2f}s for call {self.call_uuid}"
+            )
+            self._schedule_graceful_hangup(self._pending_hangup_grace_s)
+        except asyncio.CancelledError:
+            return
+
+    def _cancel_pending_hangup(self, reason: str = "unspecified") -> None:
         """Cancel a pending post-goodbye hangup if the caller resumes speaking."""
+        cancelled_any = False
         if self._pending_hangup_task and not self._pending_hangup_task.done():
             self._pending_hangup_task.cancel()
-            logger.info(f"[EndCall] Cancelled pending graceful hangup for call {self.call_uuid}")
+            cancelled_any = True
+        if self._hangup_pause_rearm_task and not self._hangup_pause_rearm_task.done():
+            self._hangup_pause_rearm_task.cancel()
+            cancelled_any = True
+        if self._pending_hangup_paused:
+            cancelled_any = True
         self._pending_hangup_task = None
+        self._hangup_pause_rearm_task = None
+        self._pending_hangup_paused = False
+        if cancelled_any and reason != "reschedule":
+            logger.info(f"[EndCall] Cancelled pending graceful hangup for call {self.call_uuid} (reason={reason})")
 
     async def _graceful_hangup_job(self, grace_s: float) -> None:
         try:
@@ -541,6 +596,9 @@ class AsteriskVoiceSession:
         self._silence_caller_spoke_mono = 0.0
         self._silence_timeout_s = 3.0
         self._pending_hangup_task: Optional[asyncio.Task] = None
+        self._pending_hangup_grace_s: float = voice_cfg.END_CALL_GRACE_PERIOD_S
+        self._pending_hangup_paused: bool = False
+        self._hangup_pause_rearm_task: Optional[asyncio.Task] = None
         self._end_call_reason: Optional[str] = None
         self.t_speech_final_mono = 0.0
         self.t_commit_mono = 0.0
@@ -1990,7 +2048,7 @@ class AsteriskVoiceSession:
                 utterance_end_ms=voice_cfg.STT_UTTERANCE_END_MS,
             ):
                 if event_type == EVT_SPEECH_STARTED:
-                    self._cancel_pending_hangup()
+                    self._pause_pending_hangup()
                     if self.turn_commit_task and not self.turn_commit_task.done():
                         self.turn_commit_task.cancel()
                         self.turn_commit_task = None
@@ -2019,7 +2077,7 @@ class AsteriskVoiceSession:
                         continue
 
                     logger.info(f"[STT] Event {event_type}: '{transcript}' (speaking={self.is_speaking()}, greeting_active={self.greeting_active})")
-                    self._cancel_pending_hangup()
+                    self._cancel_pending_hangup(reason=f"caller_speech:{event_type}:'{transcript[:40]}'")
                     if not self.is_speaking():
                         self._arm_silence_watchdog()
 
@@ -2256,7 +2314,7 @@ class AsteriskVoiceSession:
         Shutdown hooks clearing active connections and background pipeline tasks.
         """
         logger.info(f'[AsteriskVoiceSession] Performing cleanup for call {self.call_uuid}')
-        self._cancel_pending_hangup()
+        self._cancel_pending_hangup(reason="cleanup")
         self._disarm_silence_watchdog()
         if self.stt_task and not self.stt_task.done():
             self.stt_task.cancel()

@@ -918,6 +918,19 @@ async def test_turnsm_complete_speech_final_past_hard_cap_is_not_labelled_hard_c
     assert committed == [("mujhe apni company ke liye ek website banwani hai", "speech_final")]
 
 
+def test_resolve_voice_llm_model_override_precedence(monkeypatch):
+    from app import voice_config as vc
+
+    monkeypatch.setattr(vc.voice_cfg, "OPENAI_VOICE_MODEL", "gpt-4o-mini")
+    monkeypatch.setattr(vc.voice_cfg, "OPENAI_VOICE_MODEL_OVERRIDE", None)
+    assert vc.resolve_voice_llm_model("gpt-4o") == "gpt-4o"
+    assert vc.resolve_voice_llm_model("") == "gpt-4o-mini"
+
+    monkeypatch.setattr(vc.voice_cfg, "OPENAI_VOICE_MODEL_OVERRIDE", "gpt-4.1-mini")
+    assert vc.resolve_voice_llm_model("gpt-4o") == "gpt-4.1-mini"
+
+
+
 
 
 @pytest.mark.asyncio

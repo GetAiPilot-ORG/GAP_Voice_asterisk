@@ -42,7 +42,7 @@ from app.utils.audio_telephony import (
     mask_phone_number
 )
 from app.utils.audio_conversion import ensure_pcm16_mono_8khz, chunk_pcm_for_telephony
-from app.voice_config import voice_cfg
+from app.voice_config import voice_cfg, resolve_voice_llm_model
 from app.core.logging_config import get_structured_logger
 from app.api.v1.diagnostics import diagnostics
 
@@ -1413,7 +1413,7 @@ class AsteriskVoiceSession:
         # could fire before playback_worker has registered chunk_queues[0].
         # ----------------------------------------------------------------
         llm = self.llm_service
-        model = self.config.get('model') or voice_cfg.OPENAI_VOICE_MODEL
+        model = resolve_voice_llm_model(self.config.get('model'))
         logger.info(f'[Pipeline] OpenAI request -> model={model}, max_tokens={voice_cfg.OPENAI_MAX_OUTPUT_TOKENS}')
 
         try:

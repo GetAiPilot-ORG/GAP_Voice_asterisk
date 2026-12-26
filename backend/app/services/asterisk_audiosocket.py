@@ -5,6 +5,7 @@ from collections import OrderedDict
 # Global in-memory LRU cache for synthesized greetings: (agent_id, voice_id, language, text_hash) -> pcm_8k
 _GREETING_CACHE: OrderedDict[tuple, bytes] = OrderedDict()
 _GREETING_CACHE_MAX_SIZE = 100
+_CALL_MESSAGES_HAS_LATENCY_COLS: Optional[bool] = None
 import asyncio
 import json
 import logging
@@ -80,6 +81,107 @@ def format_packet(msg_type: int, payload: bytes) -> bytes:
     payload_len = len(payload)
     header = bytes([msg_type]) + payload_len.to_bytes(2, byteorder='big')
     return header + payload
+
+
+_CHUNKER_PROTECTED_WORDS = {
+    "hai", "hoon", "ka", "ki", "ke", "ko", "se", "aur", "lekin", "because",
+    "that", "to", "of", "raha", "rahi", "kyunki",
+    "sakti", "sakta", "sakte", "karti", "karta", "kar", "bata", "chahiye",
+}
+_CHUNKER_LOOKAHEAD_WORDS = 3
+
+
+def _ends_with_sentence_punc(word: str) -> bool:
+    return len(word) > 0 and word[-1] in ('.', '?', '!', '\u0964')
+
+
+def _ends_with_pause_punc(word: str) -> bool:
+    return len(word) > 0 and word[-1] in (',', ';', ':')
+
+
+def _is_protected_chunk_word(word: str) -> bool:
+    return word.lower().strip(".,?!:;।") in _CHUNKER_PROTECTED_WORDS
+
+
+def pop_ready_speech_chunk(words_list: list[str], is_first: bool) -> Optional[str]:
+    """
+    Decides whether words_list has a ready TTS chunk and returns it (mutating words_list).
+    Uses a 3-word lookahead for mid-sentence splits so sentences are never split
+    just 1-3 words before their ending punctuation.
+    """
+    num_words = len(words_list)
+    if num_words == 0:
+        return None
+
+    # 1. Complete sentence ending (. ? ! ।) — release immediately (>= 4 words)
+    if _ends_with_sentence_punc(words_list[-1]) and num_words >= 4:
+        chunk_text = ' '.join(words_list)
+        words_list.clear()
+        return chunk_text
+
+    min_pause_words = voice_cfg.TTS_CHUNK_FIRST_WORD_MIN if is_first else voice_cfg.TTS_CHUNK_WORD_MIN
+    max_words = voice_cfg.TTS_CHUNK_FIRST_WORD_MAX if is_first else 18
+
+    # 2. Only split mid-sentence once >= 3 lookahead words confirm the sentence didn't just end
+    if num_words - _CHUNKER_LOOKAHEAD_WORDS <= 0:
+        return None
+
+    search_end = num_words - _CHUNKER_LOOKAHEAD_WORDS
+    split_idx: Optional[int] = None
+
+    # Prefer a pause punctuation boundary once min_pause_words is reached
+    for idx in range(min_pause_words - 1, search_end):
+        w = words_list[idx]
+        if _ends_with_pause_punc(w) and not _is_protected_chunk_word(w):
+            split_idx = idx
+            break
+
+    # Otherwise split at max_words (if not a protected trailing word)
+    if split_idx is None and search_end >= max_words:
+        candidate = max_words - 1
+        while candidate < search_end and _is_protected_chunk_word(words_list[candidate]):
+            candidate += 1
+        if candidate < search_end:
+            split_idx = candidate
+
+    if split_idx is not None:
+        chunk_text = ' '.join(words_list[:split_idx + 1])
+        del words_list[:split_idx + 1]
+        return chunk_text
+
+    return None
+
+
+def pop_first_chunk_on_timeout(words_list: list[str], force: bool = False) -> Optional[str]:
+    """
+    Releases a safe prefix on first-chunk timeout without chopping right before
+    the final 1-2 words (e.g. 'bata sakti / ho?').
+    Prefers a pause punctuation boundary; otherwise requires >= 8 words and a
+    non-protected trailing word unless force=True.
+    """
+    num_words = len(words_list)
+    if num_words == 0:
+        return None
+
+    if _ends_with_sentence_punc(words_list[-1]) and num_words >= 4:
+        chunk_text = ' '.join(words_list)
+        words_list.clear()
+        return chunk_text
+
+    # Prefer splitting at an internal pause punctuation (, ; :) if >= min words
+    for idx in range(voice_cfg.TTS_CHUNK_FIRST_WORD_MIN - 1, num_words - 1):
+        if _ends_with_pause_punc(words_list[idx]) and not _is_protected_chunk_word(words_list[idx]):
+            chunk_text = ' '.join(words_list[:idx + 1])
+            del words_list[:idx + 1]
+            return chunk_text
+
+    if not force:
+        if num_words < 8 or _is_protected_chunk_word(words_list[-1]):
+            return None
+
+    chunk_text = ' '.join(words_list)
+    words_list.clear()
+    return chunk_text
 
 
 def _pad_pcm_frame_320(chunk: bytes) -> bytes:
@@ -220,6 +322,46 @@ class AsteriskVoiceSession:
 
         self.turn_commit_task = asyncio.create_task(_commit_job())
 
+    def _arm_silence_watchdog(self, now_mono: Optional[float] = None) -> None:
+        """Arm or extend the 3s post-speech silence watchdog without per-frame task churn."""
+        self._silence_caller_spoke_mono = now_mono if now_mono is not None else time.monotonic()
+        if self._silence_watchdog_task is None or self._silence_watchdog_task.done():
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return
+            self._silence_watchdog_task = loop.create_task(self._silence_watchdog_loop())
+
+    def _disarm_silence_watchdog(self) -> None:
+        """Cancel the silence watchdog once reply audio starts or session cleans up."""
+        self._silence_caller_spoke_mono = 0.0
+        if self._silence_watchdog_task and not self._silence_watchdog_task.done():
+            self._silence_watchdog_task.cancel()
+        self._silence_watchdog_task = None
+
+    async def _silence_watchdog_loop(self) -> None:
+        """Warn if caller spoke and no reply audio starts within _silence_timeout_s."""
+        try:
+            while self._silence_caller_spoke_mono > 0.0:
+                deadline = self._silence_caller_spoke_mono + self._silence_timeout_s
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    await asyncio.sleep(remaining)
+                    continue
+                if self.is_speaking():
+                    self._silence_caller_spoke_mono = 0.0
+                    return
+                elapsed = time.monotonic() - self._silence_caller_spoke_mono
+                logger.warning(
+                    f"[SILENCE] Caller spoke {elapsed:.2f}s ago and no reply audio started "
+                    f"(turn_state={self.turn_state}, state={self._state}, "
+                    f"acc='{self.accumulated_transcript[:40]}')"
+                )
+                self._silence_caller_spoke_mono = 0.0
+                return
+        except asyncio.CancelledError:
+            return
+
     def __init__(
         self,
         reader: asyncio.StreamReader,
@@ -261,6 +403,9 @@ class AsteriskVoiceSession:
         self.turn_commit_timestamp = 0.0
         self.t_speech_final = 0.0
         self.t_last_caller_speech = 0.0
+        self._silence_watchdog_task = None
+        self._silence_caller_spoke_mono = 0.0
+        self._silence_timeout_s = 3.0
         self.t_speech_final_mono = 0.0
         self.t_commit_mono = 0.0
         self.t_tts_first_byte_mono = 0.0
@@ -926,6 +1071,7 @@ class AsteriskVoiceSession:
         t_commit_mono = getattr(self, 't_commit_mono', 0.0) or t_pipeline_mono
         commit_path = "greeting" if is_greeting else getattr(self, 'last_commit_path', 'unknown')
         self.t_last_caller_speech = 0.0
+        self.t_speech_final = 0.0
         self.t_speech_final_mono = 0.0
         self.t_tts_first_byte_mono = 0.0
         self.t_first_frame_mono = 0.0
@@ -1003,6 +1149,7 @@ class AsteriskVoiceSession:
             total_playback_ms: Optional[int] = None
         ):
             """DB write - runs in a thread, records start time at pipeline trigger and turn latency metrics."""
+            global _CALL_MESSAGES_HAS_LATENCY_COLS
             try:
                 db = get_supabase_client()
                 base_payload = {
@@ -1015,6 +1162,10 @@ class AsteriskVoiceSession:
                 }
                 if total_playback_ms is not None:
                     base_payload['duration_ms'] = total_playback_ms
+
+                if _CALL_MESSAGES_HAS_LATENCY_COLS is False:
+                    db.table('call_messages').insert(base_payload).execute()
+                    return
 
                 payload = dict(base_payload)
                 if llm_first_token_ms is not None:
@@ -1029,9 +1180,14 @@ class AsteriskVoiceSession:
                 try:
                     db.table('call_messages').insert(payload).execute()
                 except Exception as col_err:
-                    # Fallback when optional turn-latency columns are not present in call_messages schema
+                    err_body = getattr(col_err, 'message', None) or str(col_err)
                     if payload != base_payload:
-                        logger.debug(f'[Pipeline] Retrying assistant message insert without optional latency columns: {col_err}')
+                        logger.warning(
+                            f'[Pipeline] call_messages insert returned error ({err_body}); '
+                            f'falling back to base payload without optional latency columns'
+                        )
+                        if 'PGRST204' in err_body or 'column' in err_body.lower():
+                            _CALL_MESSAGES_HAS_LATENCY_COLS = False
                         db.table('call_messages').insert(base_payload).execute()
                     else:
                         raise
@@ -1138,6 +1294,7 @@ class AsteriskVoiceSession:
                         if frame_count == 1:
                             self.first_audio_frame_time = time.time()
                             self.t_first_frame_mono = time.monotonic()
+                            self._disarm_silence_watchdog()
 
                         packet = bytes([0x10]) + len(chunk).to_bytes(2, 'big') + chunk
                         async with self._writer_lock:
@@ -1169,7 +1326,7 @@ class AsteriskVoiceSession:
                 elapsed = int((time.time() - pipeline_start) * 1000)
                 logger.info(f'[Pipeline] COMPLETED {pipeline_type.upper()} in {elapsed}ms for call {self.call_uuid}')
 
-                commit_delay_ms = int((pipeline_start - self.t_speech_final) * 1000) if self.t_speech_final > 0 else 0
+                commit_delay_ms = int((t_commit_mono - t_sf_mono) * 1000) if (t_sf_mono > 0 and t_commit_mono >= t_sf_mono) else 0
                 llm_tok_ms = int((llm_first_token_time - pipeline_start) * 1000) if llm_first_token_time else None
                 first_sent_ms = int((first_sentence_ready_time - pipeline_start) * 1000) if first_sentence_ready_time else None
                 tts_byte_ms = int((getattr(self, 'tts_first_byte_time', 0.0) - pipeline_start) * 1000) if getattr(self, 'tts_first_byte_time', 0.0) > 0 else None
@@ -1226,48 +1383,6 @@ class AsteriskVoiceSession:
                 playback_buffer = bytearray()
                 playback_offset = 0
 
-                # Protected / Conjunction Words
-                PROTECTED_WORDS = {
-                    "hai", "hoon", "ka", "ki", "ke", "ko", "se", "aur", "lekin", "because", 
-                    "that", "to", "of", "raha", "rahi", "kyunki"
-                }
-
-                def ends_with_sentence_punc(word: str) -> bool:
-                    return len(word) > 0 and word[-1] in ('.', '?', '!', '\u0964')
-
-                def ends_with_pause_punc(word: str) -> bool:
-                    return len(word) > 0 and word[-1] in (',', ';', ':')
-
-                def is_protected_word(word: str) -> bool:
-                    return word.lower().strip(".,?!:;।") in PROTECTED_WORDS
-
-                def should_release(words_list: list[str], is_first: bool) -> bool:
-                    num_words = len(words_list)
-                    if num_words == 0:
-                        return False
-
-                    last_word = words_list[-1]
-
-                    # Complete sentence ending (. ? ! ।) — require >= 4 words so 1-3 word openers
-                    # ("Ji bilkul!", "Theek hai.") stay attached to the main sentence without prosody breaks
-                    if ends_with_sentence_punc(last_word) and num_words >= 4:
-                        return True
-
-                    # Fast First Chunk: release at pause punctuation after >= 4 words, or >= 6 words total
-                    if is_first:
-                        if ends_with_pause_punc(last_word) and num_words >= voice_cfg.TTS_CHUNK_FIRST_WORD_MIN:
-                            return True
-                        if num_words >= voice_cfg.TTS_CHUNK_FIRST_WORD_MAX and not is_protected_word(last_word):
-                            return True
-                    else:
-                        # Subsequent chunks: release at pause punctuation after >= TTS_CHUNK_WORD_MIN words, or 18 words max
-                        if ends_with_pause_punc(last_word) and num_words >= voice_cfg.TTS_CHUNK_WORD_MIN and not is_protected_word(last_word):
-                            return True
-                        if num_words >= 18 and not is_protected_word(last_word):
-                            return True
-
-                    return False
-
                 # 1. LLM Reader Task
                 async def llm_reader():
                     nonlocal first_token_logged, full_response, llm_first_token_time, t_llm_first_token_mono
@@ -1301,14 +1416,16 @@ class AsteriskVoiceSession:
                     token_buffer = ""
                     sentence_idx = 0
                     first_token_arrival = None
+                    timeout_extensions = 0
 
                     try:
                         while True:
-                            # Apply TTS_CHUNK_TIMEOUT_MS (300ms) for the FIRST chunk only
+                            # Apply TTS_CHUNK_TIMEOUT_MS for the FIRST chunk only
                             timeout = None
                             if is_first_chunk and first_token_arrival and len(words_list) >= 3:
                                 elapsed_since_first = time.time() - first_token_arrival
-                                remaining = (voice_cfg.TTS_CHUNK_TIMEOUT_MS / 1000.0) - elapsed_since_first
+                                target_s = (voice_cfg.TTS_CHUNK_TIMEOUT_MS / 1000.0) + (timeout_extensions * 0.15)
+                                remaining = target_s - elapsed_since_first
                                 timeout = max(0.01, remaining)
 
                             try:
@@ -1317,17 +1434,20 @@ class AsteriskVoiceSession:
                                 else:
                                     token = await token_queue.get()
                             except asyncio.TimeoutError:
-                                # Timeout triggered for first chunk: force release buffered words
+                                # Timeout triggered for first chunk: avoid splitting mid-phrase (e.g. "bata sakti / ho?")
                                 if words_list and is_first_chunk:
-                                    chunk_text = ' '.join(words_list)
-                                    if not first_sentence_ready_time:
-                                        first_sentence_ready_time = time.time()
-                                    logger.info(f"[Pipeline] First chunk timeout release ({len(words_list)} words): '{chunk_text}'")
-                                    await sentence_queue.put((sentence_idx, chunk_text))
-                                    max_built_idx = sentence_idx
-                                    sentence_idx += 1
-                                    words_list = []
-                                    is_first_chunk = False
+                                    force_release = timeout_extensions >= 2
+                                    chunk_text = pop_first_chunk_on_timeout(words_list, force=force_release)
+                                    if chunk_text:
+                                        if not first_sentence_ready_time:
+                                            first_sentence_ready_time = time.time()
+                                        logger.info(f"[Pipeline] First chunk timeout release ({len(chunk_text.split())} words): '{chunk_text}'")
+                                        await sentence_queue.put((sentence_idx, chunk_text))
+                                        max_built_idx = sentence_idx
+                                        sentence_idx += 1
+                                        is_first_chunk = False
+                                    else:
+                                        timeout_extensions += 1
                                 continue
 
                             if token is None:
@@ -1348,8 +1468,8 @@ class AsteriskVoiceSession:
                             for word in completed_words:
                                 words_list.append(word)
 
-                                if should_release(words_list, is_first_chunk):
-                                    chunk_text = ' '.join(words_list)
+                                chunk_text = pop_ready_speech_chunk(words_list, is_first_chunk)
+                                if chunk_text:
                                     if not first_sentence_ready_time:
                                         first_sentence_ready_time = time.time()
                                     logger.info(f"[Pipeline] Sentence {sentence_idx} Ready: '{chunk_text[:50]}'")
@@ -1358,7 +1478,6 @@ class AsteriskVoiceSession:
                                     max_built_idx = sentence_idx
 
                                     sentence_idx += 1
-                                    words_list = []
                                     is_first_chunk = False
 
                         if token_buffer.strip():
@@ -1506,6 +1625,7 @@ class AsteriskVoiceSession:
                             first_frame_logged = True
                             self.first_audio_frame_time = time.time()
                             self.t_first_frame_mono = time.monotonic()
+                            self._disarm_silence_watchdog()
                             first_audio_ms = int((self.first_audio_frame_time - pipeline_start) * 1000)
                             logger.info(f"[Pipeline] First audio frame played at {first_audio_ms}ms for call {self.call_uuid}")
 
@@ -1589,7 +1709,7 @@ class AsteriskVoiceSession:
                 elapsed = int((time.time() - pipeline_start) * 1000)
                 logger.info(f'[Pipeline] COMPLETED {pipeline_type.upper()} in {elapsed}ms for call {self.call_uuid}')
 
-                commit_delay_ms = int((pipeline_start - self.t_speech_final) * 1000) if self.t_speech_final > 0 else 0
+                commit_delay_ms = int((t_commit_mono - t_sf_mono) * 1000) if (t_sf_mono > 0 and t_commit_mono >= t_sf_mono) else 0
                 llm_tok_ms = int((llm_first_token_time - pipeline_start) * 1000) if llm_first_token_time else None
                 first_sent_ms = int((first_sentence_ready_time - pipeline_start) * 1000) if first_sentence_ready_time else None
                 tts_byte_ms = int((getattr(self, 'tts_first_byte_time', 0.0) - pipeline_start) * 1000) if getattr(self, 'tts_first_byte_time', 0.0) > 0 else None
@@ -1694,6 +1814,8 @@ class AsteriskVoiceSession:
                         continue
 
                     logger.info(f"[STT] Event {event_type}: '{transcript}' (speaking={self.is_speaking()}, greeting_active={self.greeting_active})")
+                    if not self.is_speaking():
+                        self._arm_silence_watchdog()
 
                     # 1. BARGE-IN (When bot is actively speaking)
                     if self.is_speaking():
@@ -1860,7 +1982,10 @@ class AsteriskVoiceSession:
                     if len(payload) > 0 and msg_type == 16:
                         self.last_audio_energy = calculate_pcm_rms(payload)
                         if self.last_audio_energy >= 350.0:
-                            self.t_last_caller_speech = time.monotonic()
+                            now_mono = time.monotonic()
+                            self.t_last_caller_speech = now_mono
+                            if not self.is_speaking():
+                                self._arm_silence_watchdog(now_mono)
                         if self.stt_task is None or self.stt_task.done():
                             logger.warning('[AudioSocket] STT task was done/dead - restarting')
                             self.stt_task = asyncio.create_task(self.stt_loop())
@@ -1899,6 +2024,7 @@ class AsteriskVoiceSession:
         Shutdown hooks clearing active connections and background pipeline tasks.
         """
         logger.info(f'[AsteriskVoiceSession] Performing cleanup for call {self.call_uuid}')
+        self._disarm_silence_watchdog()
         if self.stt_task and not self.stt_task.done():
             self.stt_task.cancel()
         await self.cancel_llm_tts()
@@ -2006,12 +2132,15 @@ class AsteriskAudioSocketServer:
                 logger.warning(f"[AudioSocket] Hangup triggered by monitor for call {call_uuid}: reason={reason}")
                 if diag:
                     diag.session_cleanup_reason = f"cac_monitor_{reason}"
-                try:
+                def _mark_failed():
                     db = get_supabase_client()
                     db.table("calls").update({
                         "hangup_reason": reason,
                         "status": "failed"
                     }).eq("call_uuid", call_uuid).execute()
+
+                try:
+                    await asyncio.to_thread(_mark_failed)
                 except Exception as e:
                     logger.error(f"[AudioSocket] Failed to update hangup reason in DB: {e}")
                 session.close_from_manager(call_uuid)

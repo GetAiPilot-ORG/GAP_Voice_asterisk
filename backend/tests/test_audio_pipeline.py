@@ -291,3 +291,270 @@ def test_is_idle_selector_stack():
     )
     assert _is_idle_selector_stack(idle_stack) is True
     assert _is_idle_selector_stack(blocking_stack) is False
+
+
+def test_speech_chunker_avoids_splitting_before_last_words():
+    from app.services.asterisk_audiosocket import pop_ready_speech_chunk
+
+    def _chunk_sentence(text: str, is_first: bool = False) -> list[str]:
+        words = []
+        chunks = []
+        first = is_first
+        for w in text.split():
+            words.append(w)
+            ready = pop_ready_speech_chunk(words, first)
+            if ready:
+                chunks.append(ready)
+                first = False
+        if words:
+            chunks.append(" ".join(words))
+        return chunks
+
+    # Example 1: 11-word sentence with comma right before last word — must NOT split off "bataiye."
+    ex1 = "Agar aapko aur kuch chahiye ya koi aur detail deni hai, bataiye."
+    assert _chunk_sentence(ex1, is_first=True) == [ex1]
+    assert _chunk_sentence(ex1, is_first=False) == [ex1]
+
+    # Example 2: 11-13 word question — must NOT split off "chahiye?" / "chahte hain?"
+    ex2 = "Aap beauty parlor ke liye footer mein newsletter section chahte hain?"
+    assert _chunk_sentence(ex2, is_first=True) == [ex2]
+    assert _chunk_sentence(ex2, is_first=False) == [ex2]
+
+    # Long multi-clause sentence (> 15 words) STILL splits for low latency
+    long_ex = "Ji bilkul, hamare end-to-end plans sirf 9999 rupees se start hote hain, aur ismein website bhi milti hai."
+    long_chunks = _chunk_sentence(long_ex, is_first=True)
+    assert len(long_chunks) == 2
+    assert long_chunks[0].endswith(",")
+
+
+def test_call_usage_upsert_omits_non_schema_fields_and_logs_errors(caplog):
+    import logging
+    from unittest.mock import MagicMock, patch
+    from app.services.call_session_manager import CallSessionManager
+
+    csm = CallSessionManager()
+    csm.active_calls["uuid-usage-1"] = {
+        "call_uuid": "uuid-usage-1",
+        "workspace_id": "ws-1",
+        "agent_id": "ag-1",
+        "status": "in_progress",
+        "started_at": "2026-12-24T10:00:00+00:00",
+        "direction": "inbound",
+    }
+
+    mock_db = MagicMock()
+    captured = {}
+
+    def _capture_upsert(payload, on_conflict=None):
+        captured["payload"] = payload
+        m = MagicMock()
+        m.execute.side_effect = RuntimeError("PGRST204: some error body")
+        return m
+
+    mock_db.table.return_value.upsert.side_effect = _capture_upsert
+    mock_db.table.return_value.select.return_value.eq.return_value.limit.return_value.execute.return_value.data = []
+
+    with patch("app.services.call_session_manager.get_supabase_client", return_value=mock_db), \
+         patch("app.services.call_admission_control.release_call_reservation"), \
+         caplog.at_level(logging.WARNING):
+        import asyncio
+        # Run end_call inside an event loop so asyncio.to_thread executes
+        async def _run():
+            csm.end_call("uuid-usage-1", "hangup")
+            await asyncio.sleep(0.1)
+        asyncio.run(_run())
+
+    assert "credits_used" not in captured["payload"]
+    assert "stt_audio_seconds" not in captured["payload"]
+    assert "stt_minutes" in captured["payload"]
+    assert "PGRST204: some error body" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_end_call_releases_reservation_off_event_loop():
+    import threading
+    from unittest.mock import MagicMock, patch
+    from app.services.call_session_manager import CallSessionManager
+
+    csm = CallSessionManager()
+    csm.active_calls["uuid-async-hangup"] = {
+        "call_uuid": "uuid-async-hangup",
+        "workspace_id": "ws-1",
+        "agent_id": "ag-1",
+        "status": "in_progress",
+        "started_at": "2026-12-24T10:00:00+00:00",
+        "direction": "inbound",
+    }
+
+    main_tid = threading.get_ident()
+    release_tids = []
+    done = asyncio.Event()
+
+    def _fake_release(cid):
+        release_tids.append(threading.get_ident())
+        done.set()
+
+    mock_db = MagicMock()
+    with patch("app.services.call_session_manager.get_supabase_client", return_value=mock_db), \
+         patch("app.services.call_admission_control.release_call_reservation", side_effect=_fake_release):
+        csm.end_call("uuid-async-hangup", "normal_clearing")
+        # Must NOT have executed synchronously on the event loop thread
+        assert release_tids == []
+        await asyncio.wait_for(done.wait(), timeout=2.0)
+
+    assert len(release_tids) == 1
+    assert release_tids[0] != main_tid
+
+
+def test_call_usage_converts_stt_audio_seconds_to_stt_minutes():
+    from datetime import datetime, timezone, timedelta
+    from unittest.mock import MagicMock, patch
+    from app.services.call_session_manager import CallSessionManager
+
+    csm = CallSessionManager()
+    started = (datetime.now(timezone.utc) - timedelta(seconds=90)).isoformat()
+    csm.active_calls["uuid-stt-min"] = {
+        "call_uuid": "uuid-stt-min",
+        "workspace_id": "ws-1",
+        "agent_id": "ag-1",
+        "status": "in_progress",
+        "started_at": started,
+        "direction": "inbound",
+    }
+
+    mock_db = MagicMock()
+    captured = {}
+
+    def _capture_upsert(payload, on_conflict=None):
+        captured["payload"] = payload
+        return MagicMock()
+
+    mock_db.table.return_value.upsert.side_effect = _capture_upsert
+
+    with patch("app.services.call_session_manager.get_supabase_client", return_value=mock_db), \
+         patch("app.services.call_admission_control.release_call_reservation"), \
+         patch("app.services.cost_calculator.calculate_provider_costs", return_value={
+             "duration_seconds": 90,
+             "stt_audio_seconds": 90.0,
+             "stt_cost_inr": 0.1,
+             "llm_input_tokens": 100,
+             "llm_output_tokens": 50,
+             "llm_cost_inr": 0.05,
+             "tts_characters": 200,
+             "tts_cost_inr": 0.2,
+             "telephony_cost_inr": 0.5,
+             "total_cost_inr": 0.85,
+             "credits_used": 0.85,
+         }):
+        async def _run():
+            csm.end_call("uuid-stt-min", "normal_clearing")
+            await asyncio.sleep(0.1)
+        asyncio.run(_run())
+
+    assert "stt_audio_seconds" not in captured["payload"]
+    assert captured["payload"]["stt_minutes"] == 1.5
+
+
+def test_tts_sanitizer_preserves_leading_numbers():
+    from app.utils.tts_sanitizer import sanitize_text_for_tts
+
+    assert sanitize_text_for_tts("20 minutes ka free demo milta hai.") == "20 minutes ka free demo milta hai."
+    assert sanitize_text_for_tts("10,000 rupees plan") == "10,000 rupees plan"
+    assert sanitize_text_for_tts("1. Website\n2. Ads\n- SEO") == "Website Ads SEO"
+
+
+def test_first_chunk_timeout_does_not_split_bata_sakti_ho():
+    from app.services.asterisk_audiosocket import pop_first_chunk_on_timeout, pop_ready_speech_chunk
+
+    # Simulate timeout firing right when "sakti" is buffered before "ho?" arrives
+    words = "Kya aap mujhe website ke baare mein bata sakti".split()
+    assert pop_first_chunk_on_timeout(words, force=False) is None
+    assert words[-1] == "sakti"
+
+    # Once "ho?" arrives, the complete sentence releases together
+    words.append("ho?")
+    assert pop_ready_speech_chunk(words, is_first=True) == "Kya aap mujhe website ke baare mein bata sakti ho?"
+    assert words == []
+
+
+@pytest.mark.asyncio
+async def test_silence_watchdog_warns_with_turn_state_and_disarms(caplog):
+    import logging
+    from unittest.mock import MagicMock
+    from app.services.asterisk_audiosocket import AsteriskVoiceSession
+
+    session = AsteriskVoiceSession(
+        call_uuid="00000000-0000-0000-0000-000000000042",
+        reader=MagicMock(),
+        writer=MagicMock(),
+        context={},
+    )
+    session._silence_timeout_s = 0.05
+    session.turn_state = "POSSIBLE_END"
+    session.accumulated_transcript = "haan batao"
+
+    with caplog.at_level(logging.WARNING):
+        session._arm_silence_watchdog()
+        await asyncio.sleep(0.12)
+
+    assert any(
+        "[SILENCE]" in rec.message and "turn_state=POSSIBLE_END" in rec.message
+        for rec in caplog.records
+    ), f"Expected SILENCE warning, got: {[r.message for r in caplog.records]}"
+
+    # Disarming before timeout prevents a warning
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        session._arm_silence_watchdog()
+        session._disarm_silence_watchdog()
+        await asyncio.sleep(0.10)
+
+    assert not any("[SILENCE]" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_safety_net_final_does_not_inherit_stale_commit_delay_ms(caplog):
+    import json
+    import logging
+    import time
+    from unittest.mock import AsyncMock, MagicMock
+    from app.services.asterisk_audiosocket import AsteriskVoiceSession
+
+    writer = MagicMock()
+    writer.is_closing.return_value = False
+    writer.write = MagicMock()
+    writer.drain = AsyncMock()
+
+    session = AsteriskVoiceSession(
+        call_uuid="00000000-0000-0000-0000-000000000043",
+        reader=MagicMock(),
+        writer=writer,
+        context={},
+    )
+
+    async def _fake_llm_stream(*args, **kwargs):
+        yield "Ok."
+
+    session.llm_service.generate_stream = _fake_llm_stream
+    session._synthesize_to_pcm_8k = AsyncMock(return_value=b"\x01\x00" * 160)
+
+    # Simulate Turn 1 having set t_speech_final ~15s ago, and Turn 2 committing via safety_net_final
+    session.t_speech_final = time.time() - 15.0
+    session.t_speech_final_mono = 0.0
+    session.t_commit_mono = time.monotonic()
+    session.last_commit_path = "safety_net_final"
+
+    with caplog.at_level(logging.INFO):
+        await session.run_llm_tts_pipeline("haan")
+
+    latency_records = [
+        json.loads(r.message.split("[LatencyTurn] ", 1)[1])
+        for r in caplog.records
+        if "[LatencyTurn] " in r.message
+    ]
+    assert len(latency_records) == 1
+    assert latency_records[0]["commit_path"] == "safety_net_final"
+    assert latency_records[0]["commit_delay_ms"] == 0
+    assert session.t_speech_final == 0.0
+
+

@@ -322,6 +322,46 @@ class AsteriskVoiceSession:
 
         self.turn_commit_task = asyncio.create_task(_commit_job())
 
+    def _arm_silence_watchdog(self, now_mono: Optional[float] = None) -> None:
+        """Arm or extend the 3s post-speech silence watchdog without per-frame task churn."""
+        self._silence_caller_spoke_mono = now_mono if now_mono is not None else time.monotonic()
+        if self._silence_watchdog_task is None or self._silence_watchdog_task.done():
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return
+            self._silence_watchdog_task = loop.create_task(self._silence_watchdog_loop())
+
+    def _disarm_silence_watchdog(self) -> None:
+        """Cancel the silence watchdog once reply audio starts or session cleans up."""
+        self._silence_caller_spoke_mono = 0.0
+        if self._silence_watchdog_task and not self._silence_watchdog_task.done():
+            self._silence_watchdog_task.cancel()
+        self._silence_watchdog_task = None
+
+    async def _silence_watchdog_loop(self) -> None:
+        """Warn if caller spoke and no reply audio starts within _silence_timeout_s."""
+        try:
+            while self._silence_caller_spoke_mono > 0.0:
+                deadline = self._silence_caller_spoke_mono + self._silence_timeout_s
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    await asyncio.sleep(remaining)
+                    continue
+                if self.is_speaking():
+                    self._silence_caller_spoke_mono = 0.0
+                    return
+                elapsed = time.monotonic() - self._silence_caller_spoke_mono
+                logger.warning(
+                    f"[SILENCE] Caller spoke {elapsed:.2f}s ago and no reply audio started "
+                    f"(turn_state={self.turn_state}, state={self._state}, "
+                    f"acc='{self.accumulated_transcript[:40]}')"
+                )
+                self._silence_caller_spoke_mono = 0.0
+                return
+        except asyncio.CancelledError:
+            return
+
     def __init__(
         self,
         reader: asyncio.StreamReader,
@@ -363,6 +403,9 @@ class AsteriskVoiceSession:
         self.turn_commit_timestamp = 0.0
         self.t_speech_final = 0.0
         self.t_last_caller_speech = 0.0
+        self._silence_watchdog_task = None
+        self._silence_caller_spoke_mono = 0.0
+        self._silence_timeout_s = 3.0
         self.t_speech_final_mono = 0.0
         self.t_commit_mono = 0.0
         self.t_tts_first_byte_mono = 0.0
@@ -1028,6 +1071,9 @@ class AsteriskVoiceSession:
         t_commit_mono = getattr(self, 't_commit_mono', 0.0) or t_pipeline_mono
         commit_path = "greeting" if is_greeting else getattr(self, 'last_commit_path', 'unknown')
         self.t_last_caller_speech = 0.0
+        self._silence_watchdog_task = None
+        self._silence_caller_spoke_mono = 0.0
+        self._silence_timeout_s = 3.0
         self.t_speech_final_mono = 0.0
         self.t_tts_first_byte_mono = 0.0
         self.t_first_frame_mono = 0.0
@@ -1250,6 +1296,7 @@ class AsteriskVoiceSession:
                         if frame_count == 1:
                             self.first_audio_frame_time = time.time()
                             self.t_first_frame_mono = time.monotonic()
+                            self._disarm_silence_watchdog()
 
                         packet = bytes([0x10]) + len(chunk).to_bytes(2, 'big') + chunk
                         async with self._writer_lock:
@@ -1580,6 +1627,7 @@ class AsteriskVoiceSession:
                             first_frame_logged = True
                             self.first_audio_frame_time = time.time()
                             self.t_first_frame_mono = time.monotonic()
+                            self._disarm_silence_watchdog()
                             first_audio_ms = int((self.first_audio_frame_time - pipeline_start) * 1000)
                             logger.info(f"[Pipeline] First audio frame played at {first_audio_ms}ms for call {self.call_uuid}")
 
@@ -1768,6 +1816,8 @@ class AsteriskVoiceSession:
                         continue
 
                     logger.info(f"[STT] Event {event_type}: '{transcript}' (speaking={self.is_speaking()}, greeting_active={self.greeting_active})")
+                    if not self.is_speaking():
+                        self._arm_silence_watchdog()
 
                     # 1. BARGE-IN (When bot is actively speaking)
                     if self.is_speaking():
@@ -1934,7 +1984,10 @@ class AsteriskVoiceSession:
                     if len(payload) > 0 and msg_type == 16:
                         self.last_audio_energy = calculate_pcm_rms(payload)
                         if self.last_audio_energy >= 350.0:
-                            self.t_last_caller_speech = time.monotonic()
+                            now_mono = time.monotonic()
+                            self.t_last_caller_speech = now_mono
+                            if not self.is_speaking():
+                                self._arm_silence_watchdog(now_mono)
                         if self.stt_task is None or self.stt_task.done():
                             logger.warning('[AudioSocket] STT task was done/dead - restarting')
                             self.stt_task = asyncio.create_task(self.stt_loop())
@@ -1973,6 +2026,7 @@ class AsteriskVoiceSession:
         Shutdown hooks clearing active connections and background pipeline tasks.
         """
         logger.info(f'[AsteriskVoiceSession] Performing cleanup for call {self.call_uuid}')
+        self._disarm_silence_watchdog()
         if self.stt_task and not self.stt_task.done():
             self.stt_task.cancel()
         await self.cancel_llm_tts()

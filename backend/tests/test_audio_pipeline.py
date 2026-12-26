@@ -475,3 +475,39 @@ def test_first_chunk_timeout_does_not_split_bata_sakti_ho():
     words.append("ho?")
     assert pop_ready_speech_chunk(words, is_first=True) == "Kya aap mujhe website ke baare mein bata sakti ho?"
     assert words == []
+
+
+@pytest.mark.asyncio
+async def test_silence_watchdog_warns_with_turn_state_and_disarms(caplog):
+    import logging
+    from unittest.mock import MagicMock
+    from app.services.asterisk_audiosocket import AsteriskVoiceSession
+
+    session = AsteriskVoiceSession(
+        call_uuid="00000000-0000-0000-0000-000000000042",
+        reader=MagicMock(),
+        writer=MagicMock(),
+        context={},
+    )
+    session._silence_timeout_s = 0.05
+    session.turn_state = "POSSIBLE_END"
+    session.accumulated_transcript = "haan batao"
+
+    with caplog.at_level(logging.WARNING):
+        session._arm_silence_watchdog()
+        await asyncio.sleep(0.12)
+
+    assert any(
+        "[SILENCE]" in rec.message and "turn_state=POSSIBLE_END" in rec.message
+        for rec in caplog.records
+    ), f"Expected SILENCE warning, got: {[r.message for r in caplog.records]}"
+
+    # Disarming before timeout prevents a warning
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        session._arm_silence_watchdog()
+        session._disarm_silence_watchdog()
+        await asyncio.sleep(0.10)
+
+    assert not any("[SILENCE]" in rec.message for rec in caplog.records)
+

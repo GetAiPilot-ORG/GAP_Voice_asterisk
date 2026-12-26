@@ -1989,10 +1989,7 @@ class AsteriskVoiceSession:
                     if len(payload) > 0 and msg_type == 16:
                         self.last_audio_energy = calculate_pcm_rms(payload)
                         if self.last_audio_energy >= 350.0:
-                            now_mono = time.monotonic()
-                            self.t_last_caller_speech = now_mono
-                            if not self.is_speaking():
-                                self._arm_silence_watchdog(now_mono)
+                            self.t_last_caller_speech = time.monotonic()
                         if self.stt_task is None or self.stt_task.done():
                             logger.warning('[AudioSocket] STT task was done/dead - restarting')
                             self.stt_task = asyncio.create_task(self.stt_loop())

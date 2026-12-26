@@ -609,4 +609,42 @@ async def test_turnsm_speech_started_cancels_final_then_commits_once(monkeypatch
     assert session.accumulated_transcript == ""
 
 
+@pytest.mark.asyncio
+async def test_silence_watchdog_arms_only_on_non_empty_caller_text(monkeypatch):
+    from unittest.mock import MagicMock
+    from app.services import asterisk_audiosocket as mod
+    from app.services.stt_service import EVT_INTERIM, EVT_SPEECH_STARTED, EVT_UTTERANCE_END
+
+    armed_calls = []
+
+    class FakeSTTService:
+        def __init__(self, api_key: str = ""):
+            pass
+
+        async def stream_live(self, **kwargs):
+            # Empty / non-text events should NOT arm the silence watchdog
+            yield EVT_SPEECH_STARTED, {}
+            yield EVT_INTERIM, {"transcript": "   "}
+            yield EVT_INTERIM, {"transcript": "..."}
+            yield EVT_UTTERANCE_END, {"last_word_end": 0.5}
+            await asyncio.sleep(0.01)
+            assert len(armed_calls) == 0
+            # Non-empty caller text SHOULD arm the silence watchdog
+            yield EVT_INTERIM, {"transcript": "hello"}
+
+    monkeypatch.setattr(mod, "STTService", FakeSTTService)
+
+    session = mod.AsteriskVoiceSession(
+        call_uuid="00000000-0000-0000-0000-000000000044",
+        reader=MagicMock(),
+        writer=MagicMock(),
+        context={},
+    )
+    session._arm_silence_watchdog = lambda *a, **kw: armed_calls.append(True)
+
+    await session.stt_loop()
+    assert armed_calls == [True]
+
+
+
 

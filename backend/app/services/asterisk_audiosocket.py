@@ -1071,9 +1071,7 @@ class AsteriskVoiceSession:
         t_commit_mono = getattr(self, 't_commit_mono', 0.0) or t_pipeline_mono
         commit_path = "greeting" if is_greeting else getattr(self, 'last_commit_path', 'unknown')
         self.t_last_caller_speech = 0.0
-        self._silence_watchdog_task = None
-        self._silence_caller_spoke_mono = 0.0
-        self._silence_timeout_s = 3.0
+        self.t_speech_final = 0.0
         self.t_speech_final_mono = 0.0
         self.t_tts_first_byte_mono = 0.0
         self.t_first_frame_mono = 0.0
@@ -1328,7 +1326,7 @@ class AsteriskVoiceSession:
                 elapsed = int((time.time() - pipeline_start) * 1000)
                 logger.info(f'[Pipeline] COMPLETED {pipeline_type.upper()} in {elapsed}ms for call {self.call_uuid}')
 
-                commit_delay_ms = int((pipeline_start - self.t_speech_final) * 1000) if self.t_speech_final > 0 else 0
+                commit_delay_ms = int((t_commit_mono - t_sf_mono) * 1000) if (t_sf_mono > 0 and t_commit_mono >= t_sf_mono) else 0
                 llm_tok_ms = int((llm_first_token_time - pipeline_start) * 1000) if llm_first_token_time else None
                 first_sent_ms = int((first_sentence_ready_time - pipeline_start) * 1000) if first_sentence_ready_time else None
                 tts_byte_ms = int((getattr(self, 'tts_first_byte_time', 0.0) - pipeline_start) * 1000) if getattr(self, 'tts_first_byte_time', 0.0) > 0 else None
@@ -1711,7 +1709,7 @@ class AsteriskVoiceSession:
                 elapsed = int((time.time() - pipeline_start) * 1000)
                 logger.info(f'[Pipeline] COMPLETED {pipeline_type.upper()} in {elapsed}ms for call {self.call_uuid}')
 
-                commit_delay_ms = int((pipeline_start - self.t_speech_final) * 1000) if self.t_speech_final > 0 else 0
+                commit_delay_ms = int((t_commit_mono - t_sf_mono) * 1000) if (t_sf_mono > 0 and t_commit_mono >= t_sf_mono) else 0
                 llm_tok_ms = int((llm_first_token_time - pipeline_start) * 1000) if llm_first_token_time else None
                 first_sent_ms = int((first_sentence_ready_time - pipeline_start) * 1000) if first_sentence_ready_time else None
                 tts_byte_ms = int((getattr(self, 'tts_first_byte_time', 0.0) - pipeline_start) * 1000) if getattr(self, 'tts_first_byte_time', 0.0) > 0 else None

@@ -447,27 +447,42 @@ class AsteriskVoiceSession:
 
         self._interim_commit_task = asyncio.create_task(_interim_commit_job())
 
-    def _is_duplicate_of_interim_commit(self, clean_text: str, window_s: float = 5.0) -> bool:
-        """Return True if a late final/speech_final matches a recent interim_fallback commit."""
+    def _strip_interim_committed_overlap(self, clean_text: str, window_s: float = 5.0) -> Optional[str]:
+        """
+        Compare a late final/speech_final against the last interim_fallback commit.
+        - True duplicate -> return None (suppress duplicate reply).
+        - Already-committed prefix + new words -> return ONLY the new suffix words.
+        - Unrelated text -> return clean_text unchanged.
+        """
         if not self._last_interim_committed_text or self._last_interim_committed_mono <= 0.0:
-            return False
+            return clean_text
         if (time.monotonic() - self._last_interim_committed_mono) > window_s:
             self._last_interim_committed_text = ""
             self._last_interim_committed_mono = 0.0
-            return False
+            return clean_text
         cand = self._normalize_for_dedupe(clean_text)
         last = self._last_interim_committed_text
         if not cand:
-            return False
+            return None
         if cand == last or last.startswith(cand):
-            return True
+            return None
         # Handle late final extending only the final character(s) of the same utterance (e.g. "bata" -> "batao")
         cand_words = cand.split()
         last_words = last.split()
         if len(cand_words) == len(last_words) and cand_words[:-1] == last_words[:-1]:
             if cand_words[-1].startswith(last_words[-1]) or last_words[-1].startswith(cand_words[-1]):
-                return True
-        return False
+                return None
+        # Word-boundary prefix match: keep only the new extra words that were NOT in the interim commit
+        if len(cand_words) > len(last_words) and cand_words[:len(last_words)] == last_words:
+            orig_words = clean_text.split()
+            suffix = " ".join(orig_words[len(last_words):]).strip()
+            self._last_interim_committed_text = ""
+            self._last_interim_committed_mono = 0.0
+            return suffix or None
+        # Genuinely different utterance arrived -> clear interim dedupe state
+        self._last_interim_committed_text = ""
+        self._last_interim_committed_mono = 0.0
+        return clean_text
 
     def _record_diag_frame_written(self, nbytes: int) -> None:
         """Record an outgoing AudioSocket PCM frame in per-call media diagnostics."""
@@ -2272,16 +2287,20 @@ class AsteriskVoiceSession:
                                 self._schedule_commit(0.0, commit_path="speech_final_empty_acc")
                             continue
 
-                        # Suppress duplicate late final/speech_final for text already committed by interim_fallback
-                        if not self.accumulated_transcript.strip() and self._is_duplicate_of_interim_commit(clean_text):
-                            logger.info(
-                                f"[TurnSM] Suppressing duplicate late {event_type} after interim_fallback commit: '{clean_text}'"
-                            )
-                            continue
-                        if self._last_interim_committed_text and not self.accumulated_transcript.strip():
-                            # Genuinely different utterance arrived -> clear interim dedupe state
-                            self._last_interim_committed_text = ""
-                            self._last_interim_committed_mono = 0.0
+                        # Suppress true duplicate late final/speech_final, or strip already-committed prefix
+                        if not self.accumulated_transcript.strip() and self._last_interim_committed_text:
+                            resolved_text = self._strip_interim_committed_overlap(clean_text)
+                            if resolved_text is None:
+                                logger.info(
+                                    f"[TurnSM] Suppressing duplicate late {event_type} after interim_fallback commit: '{clean_text}'"
+                                )
+                                continue
+                            if resolved_text != clean_text:
+                                logger.info(
+                                    f"[TurnSM] Stripped already-committed interim prefix from late {event_type}: "
+                                    f"'{clean_text}' -> '{resolved_text}'"
+                                )
+                                clean_text = resolved_text
 
                         self.turn_state = 'POSSIBLE_END'
                         if self.accumulated_transcript:

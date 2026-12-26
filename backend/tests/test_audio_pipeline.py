@@ -1050,6 +1050,48 @@ async def test_continuing_interims_restart_fallback_timer_and_commit_latest(monk
     assert committed == [("mujhe website chahiye", "interim_fallback")]
 
 
+@pytest.mark.asyncio
+async def test_interim_fallback_then_late_final_with_extra_words_keeps_only_new_words(monkeypatch):
+    from unittest.mock import MagicMock
+    from app.services import asterisk_audiosocket as mod
+    from app.services.stt_service import EVT_INTERIM, EVT_SPEECH_FINAL
+
+    monkeypatch.setattr(mod.voice_cfg, "TURN_COMMIT_INTERIM_FALLBACK_MS", 60)
+
+    committed = []
+
+    class FakeSTTService:
+        def __init__(self, api_key: str = ""):
+            pass
+
+        async def stream_live(self, **kwargs):
+            yield EVT_INTERIM, {"transcript": "mujhe website chahiye"}
+            await asyncio.sleep(0.12)  # interim_fallback commits first part
+            yield EVT_SPEECH_FINAL, {"transcript": "mujhe website chahiye aur price batao"}
+            await asyncio.sleep(0.05)
+
+    monkeypatch.setattr(mod, "STTService", FakeSTTService)
+
+    session = mod.AsteriskVoiceSession(
+        call_uuid="00000000-0000-0000-0000-000000000054",
+        reader=MagicMock(),
+        writer=MagicMock(),
+        context={},
+    )
+
+    async def fake_pipeline(text: str, is_greeting: bool = False):
+        committed.append((text, session.last_commit_path))
+
+    session.run_llm_tts_pipeline = fake_pipeline
+
+    await session.stt_loop()
+    assert committed == [
+        ("mujhe website chahiye", "interim_fallback"),
+        ("aur price batao", "speech_final"),
+    ]
+
+
+
 
 
 

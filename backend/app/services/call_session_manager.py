@@ -164,37 +164,37 @@ class CallSessionManager:
             except Exception as e:
                 logger.error(f"[CallSessionManager] DB status update error for {call_uuid}: {e}")
 
+        self._dispatch_bg(_update)
+        return True
+
+    @staticmethod
+    def _dispatch_bg(fn) -> None:
+        """Run a sync helper off the asyncio event loop when a loop is running."""
         try:
             loop = asyncio.get_running_loop()
-            loop.create_task(asyncio.to_thread(_update))
+            loop.create_task(asyncio.to_thread(fn))
         except RuntimeError:
             import threading
-            threading.Thread(target=_update, daemon=True).start()
-        return True
+            threading.Thread(target=fn, daemon=True).start()
 
     def end_call(self, identifier: str, reason: str = "hangup") -> bool:
         call_uuid = self.resolve_call_uuid(identifier) or identifier
         context = self.active_calls.get(call_uuid)
         if not context:
-            # Still attempt to release from Redis even if context was cleaned up
-            try:
-                from app.services.call_admission_control import release_call_reservation
-                release_call_reservation(call_uuid)
-            except Exception:
-                pass
+            # Still attempt to release reservation off the event loop even if context was cleaned up
+            def _release_only():
+                try:
+                    from app.services.call_admission_control import release_call_reservation
+                    release_call_reservation(call_uuid)
+                except Exception:
+                    pass
+            self._dispatch_bg(_release_only)
             return False
 
         # Idempotency check: avoid duplicate finalization, billing calculation, or counter updates
         if context.get("status") == "completed":
             logger.info(f"[CallSessionManager] Call {call_uuid} is already finalized (status=completed). Skipping duplicate end_call.")
             return True
-
-        # Release Redis slot
-        try:
-            from app.services.call_admission_control import release_call_reservation
-            release_call_reservation(call_uuid)
-        except Exception as e:
-            logger.error(f"[CallSessionManager] Failed to release call reservation: {e}")
 
         context["status"] = "completed"
         context["ended_at"] = datetime.now(timezone.utc).isoformat()
@@ -237,6 +237,12 @@ class CallSessionManager:
 
         def _update():
             try:
+                from app.services.call_admission_control import release_call_reservation
+                try:
+                    release_call_reservation(call_uuid)
+                except Exception as rel_err:
+                    logger.error(f"[CallSessionManager] Failed to release call reservation: {rel_err}")
+
                 # Map terminal call status accurately
                 terminal_status = "completed"
                 if reason in ("no_answer", "busy", "user_busy"):
@@ -322,12 +328,7 @@ class CallSessionManager:
             except Exception as e:
                 logger.error(f"[CallSessionManager] DB update error on end_call {call_uuid}: {e}")
 
-        try:
-            loop = asyncio.get_running_loop()
-            loop.create_task(asyncio.to_thread(_update))
-        except RuntimeError:
-            import threading
-            threading.Thread(target=_update, daemon=True).start()
+        self._dispatch_bg(_update)
         return True
 
     def register_cleanup_callback(self, call_uuid: str, callback: Callable[[str], None]) -> None:

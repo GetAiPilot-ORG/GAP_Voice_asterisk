@@ -2042,12 +2042,15 @@ class AsteriskAudioSocketServer:
                 logger.warning(f"[AudioSocket] Hangup triggered by monitor for call {call_uuid}: reason={reason}")
                 if diag:
                     diag.session_cleanup_reason = f"cac_monitor_{reason}"
-                try:
+                def _mark_failed():
                     db = get_supabase_client()
                     db.table("calls").update({
                         "hangup_reason": reason,
                         "status": "failed"
                     }).eq("call_uuid", call_uuid).execute()
+
+                try:
+                    await asyncio.to_thread(_mark_failed)
                 except Exception as e:
                     logger.error(f"[AudioSocket] Failed to update hangup reason in DB: {e}")
                 session.close_from_manager(call_uuid)

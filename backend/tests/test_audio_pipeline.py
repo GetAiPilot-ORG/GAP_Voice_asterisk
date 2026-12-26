@@ -368,3 +368,39 @@ def test_call_usage_upsert_omits_non_schema_fields_and_logs_errors(caplog):
     assert "stt_audio_seconds" not in captured["payload"]
     assert "stt_minutes" in captured["payload"]
     assert "PGRST204: some error body" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_end_call_releases_reservation_off_event_loop():
+    import threading
+    from unittest.mock import MagicMock, patch
+    from app.services.call_session_manager import CallSessionManager
+
+    csm = CallSessionManager()
+    csm.active_calls["uuid-async-hangup"] = {
+        "call_uuid": "uuid-async-hangup",
+        "workspace_id": "ws-1",
+        "agent_id": "ag-1",
+        "status": "in_progress",
+        "started_at": "2026-12-24T10:00:00+00:00",
+        "direction": "inbound",
+    }
+
+    main_tid = threading.get_ident()
+    release_tids = []
+    done = asyncio.Event()
+
+    def _fake_release(cid):
+        release_tids.append(threading.get_ident())
+        done.set()
+
+    mock_db = MagicMock()
+    with patch("app.services.call_session_manager.get_supabase_client", return_value=mock_db), \
+         patch("app.services.call_admission_control.release_call_reservation", side_effect=_fake_release):
+        csm.end_call("uuid-async-hangup", "normal_clearing")
+        # Must NOT have executed synchronously on the event loop thread
+        assert release_tids == []
+        await asyncio.wait_for(done.wait(), timeout=2.0)
+
+    assert len(release_tids) == 1
+    assert release_tids[0] != main_tid

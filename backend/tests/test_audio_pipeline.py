@@ -565,6 +565,7 @@ async def test_turnsm_speech_started_cancels_final_then_commits_once(monkeypatch
     from app.services.stt_service import EVT_FINAL, EVT_SPEECH_STARTED, EVT_UTTERANCE_END
 
     monkeypatch.setattr(mod.voice_cfg, "TURN_COMMIT_SAFETY_NET_MS", 80)
+    monkeypatch.setattr(mod.voice_cfg, "TURN_COMMIT_SPEECH_STARTED_REARM_MS", 80)
 
     committed = []
 
@@ -688,6 +689,66 @@ async def test_barge_in_logs_peak_rms_over_last_500ms(caplog, monkeypatch):
         "[Barge-In] Valid interruption" in r.message and "peak_rms_500ms=2450" in r.message
         for r in caplog.records
     ), f"Expected peak_rms_500ms=2450 in logs, got: {[r.message for r in caplog.records]}"
+
+
+@pytest.mark.asyncio
+async def test_turnsm_empty_speech_final_recovers_acc_and_punctuation_fast_path(monkeypatch):
+    from unittest.mock import MagicMock
+    from app.services import asterisk_audiosocket as mod
+    from app.services.stt_service import EVT_FINAL, EVT_INTERIM, EVT_SPEECH_FINAL
+
+    monkeypatch.setattr(mod.voice_cfg, "TURN_COMMIT_COMPLETE_FINAL_MS", 50)
+    monkeypatch.setattr(mod.voice_cfg, "TURN_COMMIT_SAFETY_NET_MS", 200)
+    monkeypatch.setattr(mod.voice_cfg, "TURN_COMMIT_CONNECTOR_WAIT_MS", 200)
+
+    committed = []
+
+    class FakeSTTService:
+        def __init__(self, api_key: str = ""):
+            pass
+
+        async def stream_live(self, **kwargs):
+            # 1. Empty SPEECH_FINAL recovers buffered accumulator immediately
+            yield EVT_FINAL, {"transcript": "haan mujhe website"}
+            await asyncio.sleep(0.01)
+            yield EVT_SPEECH_FINAL, {"transcript": ""}
+            await asyncio.sleep(0.05)
+
+            # 2. Complete EVT_FINAL (ends with '?') commits via fast path
+            yield EVT_FINAL, {"transcript": "Pricing kya hai?"}
+            await asyncio.sleep(0.10)
+
+            # 3. Incomplete EVT_FINAL (ends with 'aur') waits and merges continuation
+            yield EVT_FINAL, {"transcript": "website chahiye aur"}
+            await asyncio.sleep(0.05)
+            yield EVT_INTERIM, {"transcript": "SEO bhi"}
+            await asyncio.sleep(0.01)
+            yield EVT_SPEECH_FINAL, {"transcript": "SEO bhi"}
+            await asyncio.sleep(0.05)
+
+    monkeypatch.setattr(mod, "STTService", FakeSTTService)
+
+    session = mod.AsteriskVoiceSession(
+        call_uuid="50f22ac1-0000-0000-0000-000000000002",
+        reader=MagicMock(),
+        writer=MagicMock(),
+        context={},
+    )
+
+    async def fake_pipeline(text: str, is_greeting: bool = False):
+        committed.append((text, session.last_commit_path))
+
+    session.run_llm_tts_pipeline = fake_pipeline
+
+    await session.stt_loop()
+
+    assert committed == [
+        ("haan mujhe website", "speech_final_empty_acc"),
+        ("Pricing kya hai", "safety_net_complete_final"),
+        ("website chahiye aur SEO bhi", "speech_final"),
+    ]
+    assert session.accumulated_transcript == ""
+
 
 
 

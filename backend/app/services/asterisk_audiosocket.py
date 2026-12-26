@@ -1825,7 +1825,7 @@ class AsteriskVoiceSession:
                         logger.info(f"[TurnSM] Speech started, cancelled pending commit timer")
                     self.turn_state = 'LISTENING'
                     if not self.is_speaking() and self.accumulated_transcript.strip():
-                        rearm_wait = voice_cfg.TURN_COMMIT_SAFETY_NET_MS / 1000.0
+                        rearm_wait = voice_cfg.TURN_COMMIT_SPEECH_STARTED_REARM_MS / 1000.0
                         logger.info(
                             f"[TurnSM] Re-arming commit in {int(rearm_wait*1000)}ms for buffered acc "
                             f"in case no new words arrive"
@@ -1837,6 +1837,13 @@ class AsteriskVoiceSession:
                     transcript = payload.get('transcript', '').strip()
                     clean_text = re.sub(r'[^\w\s\u0900-\u097F]', '', transcript).strip() if transcript else ""
                     if not clean_text:
+                        if (
+                            event_type == EVT_SPEECH_FINAL
+                            and not self.is_speaking()
+                            and self.accumulated_transcript.strip()
+                        ):
+                            logger.info("[TurnSM] Empty transcript on SPEECH_FINAL with non-empty accumulator -> immediate commit")
+                            self._schedule_commit(0.0, commit_path="speech_final_empty_acc")
                         continue
 
                     logger.info(f"[STT] Event {event_type}: '{transcript}' (speaking={self.is_speaking()}, greeting_active={self.greeting_active})")
@@ -1931,10 +1938,11 @@ class AsteriskVoiceSession:
                             self.accumulated_transcript = clean_text
                             self.first_final_time = time.time()
 
-                        # Hard cap: max 1.2s wait after first final
-                        if time.time() - self.first_final_time >= 1.2:
-                            logger.info("[TurnSM] Hard cap (1.2s) reached since first final -> immediate commit")
-                            self._schedule_commit(0.0, commit_path="hard_cap_1_2s")
+                        # Hard cap: max TURN_COMMIT_HARD_CAP_S wait after first final
+                        hard_cap_s = voice_cfg.TURN_COMMIT_HARD_CAP_S
+                        if time.time() - self.first_final_time >= hard_cap_s:
+                            logger.info(f"[TurnSM] Hard cap ({hard_cap_s:.1f}s) reached since first final -> immediate commit")
+                            self._schedule_commit(0.0, commit_path="hard_cap_1_0s")
                         elif event_type == EVT_SPEECH_FINAL:
                             acc_words = self.accumulated_transcript.split()
                             last_w = acc_words[-1].lower() if acc_words else ""
@@ -1946,9 +1954,24 @@ class AsteriskVoiceSession:
                                 logger.info("[TurnSM] SPEECH_FINAL on complete utterance -> immediate commit")
                                 self._schedule_commit(0.0, commit_path="speech_final")
                         elif event_type == EVT_FINAL:
-                            safety_wait = voice_cfg.TURN_COMMIT_SAFETY_NET_MS / 1000.0
-                            logger.info(f"[TurnSM] EVT_FINAL received, scheduling safety net commit in {int(safety_wait*1000)}ms")
-                            self._schedule_commit(safety_wait, commit_path="safety_net_final")
+                            completion, _ = self._evaluate_turn_completion(transcript)
+                            if completion == "complete":
+                                safety_wait = voice_cfg.TURN_COMMIT_COMPLETE_FINAL_MS / 1000.0
+                                commit_path = "safety_net_complete_final"
+                            elif completion == "incomplete":
+                                safety_wait = max(
+                                    voice_cfg.TURN_COMMIT_SAFETY_NET_MS,
+                                    voice_cfg.TURN_COMMIT_CONNECTOR_WAIT_MS,
+                                ) / 1000.0
+                                commit_path = "safety_net_incomplete_final"
+                            else:
+                                safety_wait = voice_cfg.TURN_COMMIT_SAFETY_NET_MS / 1000.0
+                                commit_path = "safety_net_final"
+                            logger.info(
+                                f"[TurnSM] EVT_FINAL ({completion}) received, scheduling {commit_path} "
+                                f"commit in {int(safety_wait*1000)}ms"
+                            )
+                            self._schedule_commit(safety_wait, commit_path=commit_path)
 
                 elif event_type == EVT_UTTERANCE_END:
                     if not self.is_speaking() and self.accumulated_transcript.strip():

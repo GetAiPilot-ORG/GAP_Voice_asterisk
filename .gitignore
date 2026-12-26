@@ -22,6 +22,7 @@ dist-ssr/
 .dev.vars
 
 # Environment Variables
+.env
 !.env.example
 *.local
 

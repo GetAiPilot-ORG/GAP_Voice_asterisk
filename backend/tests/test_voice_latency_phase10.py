@@ -85,8 +85,8 @@ async def test_turn_commit_state_machine(fake_session):
     await asyncio.sleep(0.100)
     assert len(committed_turns) == 0
 
-    # Wait for the remaining 200ms -> should commit
-    await asyncio.sleep(0.200)
+    # Wait for the remaining connector wait + 50ms slack -> should commit
+    await asyncio.sleep((voice_cfg.TURN_COMMIT_CONNECTOR_WAIT_MS / 1000.0) - 0.050)
     assert len(committed_turns) == 1
     assert committed_turns[0] == "mujhe website aur"
 

@@ -19,6 +19,7 @@ class VoiceConfig(BaseSettings):
     TURN_COMMIT_SAFETY_NET_MS: int = 550           # Safety net commit when speech_final does not fire
     TURN_COMMIT_COMPLETE_FINAL_MS: int = 250       # Fast commit when EVT_FINAL ends with sentence punctuation
     TURN_COMMIT_SPEECH_STARTED_REARM_MS: int = 450 # Short re-arm after SpeechStarted (cough/breath) with buffered acc
+    TURN_COMMIT_INTERIM_FALLBACK_MS: int = 1500    # Commit latest interim if no final/speech_final arrives within 1.5s
     TURN_COMMIT_HARD_CAP_S: float = 1.0            # Max wait from first final before forced commit
 
     # End-call graceful hangup tuning

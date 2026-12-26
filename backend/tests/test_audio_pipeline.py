@@ -646,5 +646,50 @@ async def test_silence_watchdog_arms_only_on_non_empty_caller_text(monkeypatch):
     assert armed_calls == [True]
 
 
+@pytest.mark.asyncio
+async def test_barge_in_logs_peak_rms_over_last_500ms(caplog, monkeypatch):
+    import logging
+    import time
+    from unittest.mock import AsyncMock, MagicMock
+    from app.services import asterisk_audiosocket as mod
+    from app.services.stt_service import EVT_FINAL
+
+    class FakeSTTService:
+        def __init__(self, api_key: str = ""):
+            pass
+
+        async def stream_live(self, **kwargs):
+            yield EVT_FINAL, {"transcript": "ruko ek minute"}
+
+    monkeypatch.setattr(mod, "STTService", FakeSTTService)
+
+    session = mod.AsteriskVoiceSession(
+        call_uuid="00000000-0000-0000-0000-000000000045",
+        reader=MagicMock(),
+        writer=MagicMock(),
+        context={},
+    )
+    session.set_state("speaking")
+    session.speaking_started_at = time.time() - 2.0
+    session.cancel_llm_tts = AsyncMock()
+    session.run_llm_tts_pipeline = AsyncMock()
+
+    now = time.monotonic()
+    # Stale peak > 500ms ago (should be pruned), real speech peak 150ms ago, current frame 0
+    session._record_audio_rms(9999.0, now_mono=now - 0.8)
+    session._record_audio_rms(2450.0, now_mono=now - 0.15)
+    session._record_audio_rms(0.0, now_mono=now)
+    session.last_audio_energy = 0.0
+
+    with caplog.at_level(logging.INFO):
+        await session.stt_loop()
+
+    assert any(
+        "[Barge-In] Valid interruption" in r.message and "peak_rms_500ms=2450" in r.message
+        for r in caplog.records
+    ), f"Expected peak_rms_500ms=2450 in logs, got: {[r.message for r in caplog.records]}"
+
+
+
 
 

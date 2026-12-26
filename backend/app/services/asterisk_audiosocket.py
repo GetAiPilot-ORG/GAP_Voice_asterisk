@@ -1,6 +1,6 @@
 from __future__ import annotations
 import hashlib
-from collections import OrderedDict
+from collections import OrderedDict, deque
 
 # Global in-memory LRU cache for synthesized greetings: (agent_id, voice_id, language, text_hash) -> pcm_8k
 _GREETING_CACHE: OrderedDict[tuple, bytes] = OrderedDict()
@@ -322,6 +322,24 @@ class AsteriskVoiceSession:
 
         self.turn_commit_task = asyncio.create_task(_commit_job())
 
+    def _record_audio_rms(self, rms: float, now_mono: Optional[float] = None) -> None:
+        """Record an incoming frame's RMS and prune samples older than 500ms."""
+        now = now_mono if now_mono is not None else time.monotonic()
+        self._rms_history.append((now, rms))
+        cutoff = now - 0.5
+        while self._rms_history and self._rms_history[0][0] < cutoff:
+            self._rms_history.popleft()
+
+    def _peak_recent_rms(self, window_s: float = 0.5, now_mono: Optional[float] = None) -> float:
+        """Return peak incoming RMS over the last window_s seconds."""
+        now = now_mono if now_mono is not None else time.monotonic()
+        cutoff = now - window_s
+        while self._rms_history and self._rms_history[0][0] < cutoff:
+            self._rms_history.popleft()
+        if not self._rms_history:
+            return self.last_audio_energy
+        return max(r for _, r in self._rms_history)
+
     def _arm_silence_watchdog(self, now_mono: Optional[float] = None) -> None:
         """Arm or extend the 3s post-speech silence watchdog without per-frame task churn."""
         self._silence_caller_spoke_mono = now_mono if now_mono is not None else time.monotonic()
@@ -396,6 +414,7 @@ class AsteriskVoiceSession:
         self.greeting_protected = False  # True during initial greeting playback to guard against barge-in
         self.generation_id = 0           # Incremented on turn start/barge-in to invalidate stale audio
         self.last_audio_energy = 0.0     # Running RMS energy of incoming PCM frames
+        self._rms_history = deque()      # (monotonic_ts, rms) over last 500ms for barge-in logging
         self.turn_state = 'LISTENING'    # State machine: LISTENING -> POSSIBLE_END -> COMMITTED
         self.accumulated_transcript = ""
         self.turn_commit_task = None
@@ -1848,14 +1867,15 @@ class AsteriskVoiceSession:
 
                         elapsed_speaking = time.time() - self.speaking_started_at
                         incoming_rms = self.last_audio_energy
+                        peak_rms_500ms = self._peak_recent_rms(0.5)
 
                         # B. Echo guard (0 to 400ms): only interrupt on high-energy speech
                         if elapsed_speaking < 0.4:
                             if incoming_rms < 16000.0 or len(words) < 2:
-                                logger.debug(f'[Barge-In] Echo guard suppressed audio (elapsed={elapsed_speaking:.2f}s, rms={incoming_rms:.0f})')
+                                logger.debug(f'[Barge-In] Echo guard suppressed audio (elapsed={elapsed_speaking:.2f}s, rms={incoming_rms:.0f}, peak_rms_500ms={peak_rms_500ms:.0f})')
                                 continue
                             else:
-                                logger.info(f'[Barge-In] Early high-energy speech override inside echo guard (rms={incoming_rms:.0f})')
+                                logger.info(f'[Barge-In] Early high-energy speech override inside echo guard (rms={incoming_rms:.0f}, peak_rms_500ms={peak_rms_500ms:.0f})')
 
                         # C. Interruption validation
                         PRIORITY_INTERRUPT = {
@@ -1866,7 +1886,7 @@ class AsteriskVoiceSession:
                         if is_priority or len(words) >= 2 or incoming_rms > 14000.0:
                             logger.info(
                                 f'[Barge-In] Valid interruption ({len(words)} words, rms={incoming_rms:.0f}, '
-                                f'elapsed={elapsed_speaking:.1f}s): "{transcript}"'
+                                f'peak_rms_500ms={peak_rms_500ms:.0f}, elapsed={elapsed_speaking:.1f}s): "{transcript}"'
                             )
                             self.barge_in_event.set()
                             await self.cancel_llm_tts()
@@ -1988,6 +2008,7 @@ class AsteriskVoiceSession:
                 elif msg_type in (16, 1):
                     if len(payload) > 0 and msg_type == 16:
                         self.last_audio_energy = calculate_pcm_rms(payload)
+                        self._record_audio_rms(self.last_audio_energy)
                         if self.last_audio_energy >= 350.0:
                             self.t_last_caller_speech = time.monotonic()
                         if self.stt_task is None or self.stt_task.done():

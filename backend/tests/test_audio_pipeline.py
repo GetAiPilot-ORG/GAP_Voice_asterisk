@@ -750,6 +750,53 @@ async def test_turnsm_empty_speech_final_recovers_acc_and_punctuation_fast_path(
     assert session.accumulated_transcript == ""
 
 
+@pytest.mark.asyncio
+async def test_barge_in_distinguishes_delayed_stt_via_2s_rms_window(caplog, monkeypatch):
+    import logging
+    import time
+    from unittest.mock import AsyncMock, MagicMock
+    from app.services import asterisk_audiosocket as mod
+    from app.services.stt_service import EVT_FINAL
+
+    class FakeSTTService:
+        def __init__(self, api_key: str = ""):
+            pass
+
+        async def stream_live(self, **kwargs):
+            yield EVT_FINAL, {"transcript": "ruko zara"}
+
+    monkeypatch.setattr(mod, "STTService", FakeSTTService)
+
+    session = mod.AsteriskVoiceSession(
+        call_uuid="00000000-0000-0000-0000-000000000046",
+        reader=MagicMock(),
+        writer=MagicMock(),
+        context={},
+    )
+    session.set_state("speaking")
+    session.speaking_started_at = time.time() - 2.0
+    session.cancel_llm_tts = AsyncMock()
+    session.run_llm_tts_pipeline = AsyncMock()
+
+    now = time.monotonic()
+    # Speech happened 900ms ago (outside 500ms window, inside 2000ms window); current 500ms is silence
+    session._record_audio_rms(1850.0, now_mono=now - 0.9)
+    session._record_audio_rms(0.0, now_mono=now)
+    session.last_audio_energy = 0.0
+
+    with caplog.at_level(logging.INFO):
+        await session.stt_loop()
+
+    assert any(
+        "[Barge-In] Valid interruption" in r.message
+        and "peak_rms_500ms=0" in r.message
+        and "peak_rms_2000ms=1850" in r.message
+        and "delayed_stt=True" in r.message
+        for r in caplog.records
+    ), f"Expected delayed_stt=True with peak_rms_2000ms=1850, got: {[r.message for r in caplog.records]}"
+
+
+
 
 
 

@@ -323,22 +323,23 @@ class AsteriskVoiceSession:
         self.turn_commit_task = asyncio.create_task(_commit_job())
 
     def _record_audio_rms(self, rms: float, now_mono: Optional[float] = None) -> None:
-        """Record an incoming frame's RMS and prune samples older than 500ms."""
+        """Record an incoming frame's RMS and retain the last 2000ms for delayed STT diagnostics."""
         now = now_mono if now_mono is not None else time.monotonic()
         self._rms_history.append((now, rms))
-        cutoff = now - 0.5
+        cutoff = now - 2.0
         while self._rms_history and self._rms_history[0][0] < cutoff:
             self._rms_history.popleft()
 
     def _peak_recent_rms(self, window_s: float = 0.5, now_mono: Optional[float] = None) -> float:
-        """Return peak incoming RMS over the last window_s seconds."""
+        """Return peak incoming RMS over the last window_s seconds without evicting the 2s history."""
         now = now_mono if now_mono is not None else time.monotonic()
-        cutoff = now - window_s
-        while self._rms_history and self._rms_history[0][0] < cutoff:
+        prune_cutoff = now - 2.0
+        while self._rms_history and self._rms_history[0][0] < prune_cutoff:
             self._rms_history.popleft()
         if not self._rms_history:
             return self.last_audio_energy
-        return max(r for _, r in self._rms_history)
+        cutoff = now - window_s
+        return max((r for ts, r in self._rms_history if ts >= cutoff), default=0.0)
 
     def _arm_silence_watchdog(self, now_mono: Optional[float] = None) -> None:
         """Arm or extend the 3s post-speech silence watchdog without per-frame task churn."""
@@ -1875,16 +1876,26 @@ class AsteriskVoiceSession:
                         elapsed_speaking = time.time() - self.speaking_started_at
                         incoming_rms = self.last_audio_energy
                         peak_rms_500ms = self._peak_recent_rms(0.5)
+                        peak_rms_2000ms = self._peak_recent_rms(2.0)
+                        delayed_stt = peak_rms_500ms == 0.0 and peak_rms_2000ms >= 350.0
 
                         # B. Echo guard (0 to 400ms): only interrupt on high-energy speech
                         if elapsed_speaking < 0.4:
                             if incoming_rms < 16000.0 or len(words) < 2:
-                                logger.debug(f'[Barge-In] Echo guard suppressed audio (elapsed={elapsed_speaking:.2f}s, rms={incoming_rms:.0f}, peak_rms_500ms={peak_rms_500ms:.0f})')
+                                logger.debug(
+                                    f'[Barge-In] Echo guard suppressed audio (elapsed={elapsed_speaking:.2f}s, '
+                                    f'rms={incoming_rms:.0f}, peak_rms_500ms={peak_rms_500ms:.0f}, '
+                                    f'peak_rms_2000ms={peak_rms_2000ms:.0f})'
+                                )
                                 continue
                             else:
-                                logger.info(f'[Barge-In] Early high-energy speech override inside echo guard (rms={incoming_rms:.0f}, peak_rms_500ms={peak_rms_500ms:.0f})')
+                                logger.info(
+                                    f'[Barge-In] Early high-energy speech override inside echo guard '
+                                    f'(rms={incoming_rms:.0f}, peak_rms_500ms={peak_rms_500ms:.0f}, '
+                                    f'peak_rms_2000ms={peak_rms_2000ms:.0f})'
+                                )
 
-                        # C. Interruption validation
+                        # C. Interruption validation (preserve valid delayed STT interruptions)
                         PRIORITY_INTERRUPT = {
                             "stop", "ruko", "suno", "wait", "nahi", "no", "hello", "arre", "ek", "minute"
                         }
@@ -1893,7 +1904,8 @@ class AsteriskVoiceSession:
                         if is_priority or len(words) >= 2 or incoming_rms > 14000.0:
                             logger.info(
                                 f'[Barge-In] Valid interruption ({len(words)} words, rms={incoming_rms:.0f}, '
-                                f'peak_rms_500ms={peak_rms_500ms:.0f}, elapsed={elapsed_speaking:.1f}s): "{transcript}"'
+                                f'peak_rms_500ms={peak_rms_500ms:.0f}, peak_rms_2000ms={peak_rms_2000ms:.0f}, '
+                                f'delayed_stt={delayed_stt}, elapsed={elapsed_speaking:.1f}s): "{transcript}"'
                             )
                             self.barge_in_event.set()
                             await self.cancel_llm_tts()

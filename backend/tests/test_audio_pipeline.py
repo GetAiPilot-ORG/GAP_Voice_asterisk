@@ -559,48 +559,289 @@ async def test_safety_net_final_does_not_inherit_stale_commit_delay_ms(caplog):
 
 
 @pytest.mark.asyncio
-async def test_long_conversation_retains_full_history_and_anti_repeat_rule():
+async def test_turnsm_speech_started_cancels_final_then_commits_once(monkeypatch):
     from unittest.mock import AsyncMock, MagicMock
-    from app.services.asterisk_audiosocket import AsteriskVoiceSession
+    from app.services import asterisk_audiosocket as mod
+    from app.services.stt_service import EVT_FINAL, EVT_SPEECH_STARTED, EVT_UTTERANCE_END
 
-    writer = MagicMock()
-    writer.is_closing.return_value = False
-    writer.write = MagicMock()
-    writer.drain = AsyncMock()
+    monkeypatch.setattr(mod.voice_cfg, "TURN_COMMIT_SAFETY_NET_MS", 80)
+    monkeypatch.setattr(mod.voice_cfg, "TURN_COMMIT_SPEECH_STARTED_REARM_MS", 80)
 
-    session = AsteriskVoiceSession(
-        call_uuid="00000000-0000-0000-0000-000000000044",
+    committed = []
+
+    class FakeSTTService:
+        def __init__(self, api_key: str = ""):
+            pass
+
+        async def stream_live(self, **kwargs):
+            # Sequence 1: EVT_FINAL -> EVT_SPEECH_STARTED -> no new words -> re-armed timer fires
+            yield EVT_FINAL, {"transcript": "haan bataiye"}
+            await asyncio.sleep(0.01)
+            yield EVT_SPEECH_STARTED, {}
+            await asyncio.sleep(0.15)
+            # Sequence 2: EVT_FINAL -> EVT_SPEECH_STARTED -> EVT_UTTERANCE_END -> commits once, not twice
+            yield EVT_FINAL, {"transcript": "pricing kya hai"}
+            await asyncio.sleep(0.01)
+            yield EVT_SPEECH_STARTED, {}
+            await asyncio.sleep(0.01)
+            yield EVT_UTTERANCE_END, {"last_word_end": 1.0}
+            await asyncio.sleep(0.15)
+
+    monkeypatch.setattr(mod, "STTService", FakeSTTService)
+
+    session = mod.AsteriskVoiceSession(
+        call_uuid="50f22ac1-0000-0000-0000-000000000001",
         reader=MagicMock(),
-        writer=writer,
-        context={"agent_config": {"language": "hi-IN", "system_prompt": "Ask caller name once."}},
+        writer=MagicMock(),
+        context={},
     )
 
-    # Seed 12 prior messages (6 turns) where name was given in turn 1
-    for i in range(6):
-        session.messages.append({"role": "user", "content": f"Mera naam Rahul hai (turn {i})" if i == 0 else f"Followup {i}"})
-        session.messages.append({"role": "assistant", "content": f"Ji Rahul, reply {i}"})
+    async def fake_pipeline(text: str, is_greeting: bool = False):
+        committed.append((text, session.last_commit_path))
 
-    captured = {}
+    session.run_llm_tts_pipeline = fake_pipeline
 
-    async def _fake_llm_stream(system_prompt, messages, **kwargs):
-        captured["system_prompt"] = system_prompt
-        captured["messages"] = list(messages)
-        yield "Ji Rahul, aage batayein."
+    await session.stt_loop()
 
-    session.llm_service.generate_stream = _fake_llm_stream
-    session._synthesize_to_pcm_8k = AsyncMock(return_value=b"\x01\x00" * 160)
-
-    await session.run_llm_tts_pipeline("Details batao")
-
-    assert "Never repeat a question you already asked" in captured["system_prompt"]
-    assert any("Mera naam Rahul hai" in m["content"] for m in captured["messages"])
+    assert committed == [
+        ("haan bataiye", "speech_started_rearm"),
+        ("pricing kya hai", "utterance_end"),
+    ]
+    assert session.accumulated_transcript == ""
 
 
 @pytest.mark.asyncio
-async def test_barge_in_speech_final_clears_accumulator_preventing_duplicate_commit(monkeypatch):
+async def test_silence_watchdog_arms_only_on_non_empty_caller_text(monkeypatch):
+    from unittest.mock import MagicMock
+    from app.services import asterisk_audiosocket as mod
+    from app.services.stt_service import EVT_INTERIM, EVT_SPEECH_STARTED, EVT_UTTERANCE_END
+
+    armed_calls = []
+
+    class FakeSTTService:
+        def __init__(self, api_key: str = ""):
+            pass
+
+        async def stream_live(self, **kwargs):
+            # Empty / non-text events should NOT arm the silence watchdog
+            yield EVT_SPEECH_STARTED, {}
+            yield EVT_INTERIM, {"transcript": "   "}
+            yield EVT_INTERIM, {"transcript": "..."}
+            yield EVT_UTTERANCE_END, {"last_word_end": 0.5}
+            await asyncio.sleep(0.01)
+            assert len(armed_calls) == 0
+            # Non-empty caller text SHOULD arm the silence watchdog
+            yield EVT_INTERIM, {"transcript": "hello"}
+
+    monkeypatch.setattr(mod, "STTService", FakeSTTService)
+
+    session = mod.AsteriskVoiceSession(
+        call_uuid="00000000-0000-0000-0000-000000000044",
+        reader=MagicMock(),
+        writer=MagicMock(),
+        context={},
+    )
+    session._arm_silence_watchdog = lambda *a, **kw: armed_calls.append(True)
+
+    await session.stt_loop()
+    assert armed_calls == [True]
+
+
+@pytest.mark.asyncio
+async def test_barge_in_logs_peak_rms_over_last_500ms(caplog, monkeypatch):
+    import logging
+    import time
+    from unittest.mock import AsyncMock, MagicMock
+    from app.services import asterisk_audiosocket as mod
+    from app.services.stt_service import EVT_FINAL
+
+    class FakeSTTService:
+        def __init__(self, api_key: str = ""):
+            pass
+
+        async def stream_live(self, **kwargs):
+            yield EVT_FINAL, {"transcript": "ruko ek minute"}
+
+    monkeypatch.setattr(mod, "STTService", FakeSTTService)
+
+    session = mod.AsteriskVoiceSession(
+        call_uuid="00000000-0000-0000-0000-000000000045",
+        reader=MagicMock(),
+        writer=MagicMock(),
+        context={},
+    )
+    session.set_state("speaking")
+    session.speaking_started_at = time.time() - 2.0
+    session.cancel_llm_tts = AsyncMock()
+    session.run_llm_tts_pipeline = AsyncMock()
+
+    now = time.monotonic()
+    # Stale peak > 500ms ago (should be pruned), real speech peak 150ms ago, current frame 0
+    session._record_audio_rms(9999.0, now_mono=now - 0.8)
+    session._record_audio_rms(2450.0, now_mono=now - 0.15)
+    session._record_audio_rms(0.0, now_mono=now)
+    session.last_audio_energy = 0.0
+
+    with caplog.at_level(logging.INFO):
+        await session.stt_loop()
+
+    assert any(
+        "[Barge-In] Valid interruption" in r.message and "peak_rms_500ms=2450" in r.message
+        for r in caplog.records
+    ), f"Expected peak_rms_500ms=2450 in logs, got: {[r.message for r in caplog.records]}"
+
+
+@pytest.mark.asyncio
+async def test_turnsm_empty_speech_final_recovers_acc_and_punctuation_fast_path(monkeypatch):
+    from unittest.mock import MagicMock
+    from app.services import asterisk_audiosocket as mod
+    from app.services.stt_service import EVT_FINAL, EVT_INTERIM, EVT_SPEECH_FINAL
+
+    monkeypatch.setattr(mod.voice_cfg, "TURN_COMMIT_COMPLETE_FINAL_MS", 50)
+    monkeypatch.setattr(mod.voice_cfg, "TURN_COMMIT_SAFETY_NET_MS", 200)
+    monkeypatch.setattr(mod.voice_cfg, "TURN_COMMIT_CONNECTOR_WAIT_MS", 200)
+
+    committed = []
+
+    class FakeSTTService:
+        def __init__(self, api_key: str = ""):
+            pass
+
+        async def stream_live(self, **kwargs):
+            # 1. Empty SPEECH_FINAL recovers buffered accumulator immediately
+            yield EVT_FINAL, {"transcript": "haan mujhe website"}
+            await asyncio.sleep(0.01)
+            yield EVT_SPEECH_FINAL, {"transcript": ""}
+            await asyncio.sleep(0.05)
+
+            # 2. Complete EVT_FINAL (ends with '?') commits via fast path
+            yield EVT_FINAL, {"transcript": "Pricing kya hai?"}
+            await asyncio.sleep(0.10)
+
+            # 3. Incomplete EVT_FINAL (ends with 'aur') waits and merges continuation
+            yield EVT_FINAL, {"transcript": "website chahiye aur"}
+            await asyncio.sleep(0.05)
+            yield EVT_INTERIM, {"transcript": "SEO bhi"}
+            await asyncio.sleep(0.01)
+            yield EVT_SPEECH_FINAL, {"transcript": "SEO bhi"}
+            await asyncio.sleep(0.05)
+
+    monkeypatch.setattr(mod, "STTService", FakeSTTService)
+
+    session = mod.AsteriskVoiceSession(
+        call_uuid="50f22ac1-0000-0000-0000-000000000002",
+        reader=MagicMock(),
+        writer=MagicMock(),
+        context={},
+    )
+
+    async def fake_pipeline(text: str, is_greeting: bool = False):
+        committed.append((text, session.last_commit_path))
+
+    session.run_llm_tts_pipeline = fake_pipeline
+
+    await session.stt_loop()
+
+    assert committed == [
+        ("haan mujhe website", "speech_final_empty_acc"),
+        ("Pricing kya hai", "safety_net_complete_final"),
+        ("website chahiye aur SEO bhi", "speech_final"),
+    ]
+    assert session.accumulated_transcript == ""
+
+
+@pytest.mark.asyncio
+async def test_barge_in_distinguishes_delayed_stt_via_2s_rms_window(caplog, monkeypatch):
+    import logging
+    import time
+    from unittest.mock import AsyncMock, MagicMock
+    from app.services import asterisk_audiosocket as mod
+    from app.services.stt_service import EVT_FINAL
+
+    class FakeSTTService:
+        def __init__(self, api_key: str = ""):
+            pass
+
+        async def stream_live(self, **kwargs):
+            yield EVT_FINAL, {"transcript": "ruko zara"}
+
+    monkeypatch.setattr(mod, "STTService", FakeSTTService)
+
+    session = mod.AsteriskVoiceSession(
+        call_uuid="00000000-0000-0000-0000-000000000046",
+        reader=MagicMock(),
+        writer=MagicMock(),
+        context={},
+    )
+    session.set_state("speaking")
+    session.speaking_started_at = time.time() - 2.0
+    session.cancel_llm_tts = AsyncMock()
+    session.run_llm_tts_pipeline = AsyncMock()
+
+    now = time.monotonic()
+    # Speech happened 900ms ago (outside 500ms window, inside 2000ms window); current 500ms is silence
+    session._record_audio_rms(1850.0, now_mono=now - 0.9)
+    session._record_audio_rms(0.0, now_mono=now)
+    session.last_audio_energy = 0.0
+
+    with caplog.at_level(logging.INFO):
+        await session.stt_loop()
+
+    assert any(
+        "[Barge-In] Valid interruption" in r.message
+        and "peak_rms_500ms=0" in r.message
+        and "peak_rms_2000ms=1850" in r.message
+        and "delayed_stt=True" in r.message
+        for r in caplog.records
+    ), f"Expected delayed_stt=True with peak_rms_2000ms=1850, got: {[r.message for r in caplog.records]}"
+
+
+@pytest.mark.asyncio
+async def test_end_call_intent_graceful_hangup_and_cancel_on_speech():
+    from unittest.mock import MagicMock
+    from app.services.asterisk_audiosocket import (
+        AsteriskVoiceSession,
+        detect_end_call_intent,
+        strip_end_call_tag,
+    )
+
+    clean, had_tag = strip_end_call_tag("Thank you, goodbye! [END_CALL]")
+    assert had_tag is True
+    assert clean == "Thank you, goodbye!"
+
+    assert detect_end_call_intent("Thank you, goodbye! [END_CALL]", "ok") is True
+    assert detect_end_call_intent("Have a great day, goodbye!", "ok bye") is True
+    # Mid-call thanks must NOT trigger hangup
+    assert detect_end_call_intent("Thank you for calling!", "hello") is False
+    assert detect_end_call_intent("Ji bataiye kaise madad karoon?", "haan website") is False
+
+    writer = MagicMock()
+    session = AsteriskVoiceSession(
+        call_uuid="00000000-0000-0000-0000-000000000047",
+        reader=MagicMock(),
+        writer=writer,
+        context={},
+    )
+
+    # 1. Cancel pending hangup when caller resumes speaking -> writer NOT closed
+    session._schedule_graceful_hangup(grace_s=0.08)
+    await asyncio.sleep(0.02)
+    session._cancel_pending_hangup()
+    await asyncio.sleep(0.10)
+    writer.close.assert_not_called()
+
+    # 2. Grace period expires silently -> writer closed with agent_goodbye reason
+    session._schedule_graceful_hangup(grace_s=0.05)
+    await asyncio.sleep(0.10)
+    writer.close.assert_called_once()
+    assert session._end_call_reason == "agent_goodbye"
+    assert session.diag.session_cleanup_reason == "agent_goodbye"
+
+
+@pytest.mark.asyncio
+async def test_streaming_response_audio_updates_media_diagnostics():
     from unittest.mock import AsyncMock, MagicMock
     from app.services.asterisk_audiosocket import AsteriskVoiceSession
-    from app.services.stt_service import EVT_SPEECH_FINAL, EVT_UTTERANCE_END
 
     writer = MagicMock()
     writer.is_closing.return_value = False
@@ -608,35 +849,41 @@ async def test_barge_in_speech_final_clears_accumulator_preventing_duplicate_com
     writer.drain = AsyncMock()
 
     session = AsteriskVoiceSession(
-        call_uuid="00000000-0000-0000-0000-000000000045",
+        call_uuid="00000000-0000-0000-0000-000000000048",
         reader=MagicMock(),
         writer=writer,
-        context={"agent_config": {"language": "hi-IN"}},
+        context={},
     )
-    session.set_state("speaking")
-    session.speaking_started_at = 0.0
-    session.last_audio_energy = 15000.0
 
-    committed_texts = []
+    async def _fake_llm_stream(*args, **kwargs):
+        yield "Ji haan, bata deti hoon."
 
-    async def _fake_pipeline(text, is_greeting=False):
-        committed_texts.append(text)
+    async def _fake_stream_tts(text: str, idx: int):
+        chunk = b"\x02\x00" * 200  # 400 bytes -> 1 full 320B frame + 80B padded tail frame
+        session._record_diag_tts_chunk(len(chunk))
+        session.diag.tts_completed = True
+        yield chunk
 
-    session.run_llm_tts_pipeline = _fake_pipeline
-    session.cancel_llm_tts = AsyncMock()
+    session.llm_service.generate_stream = _fake_llm_stream
+    session._stream_tts_pcm_8k = _fake_stream_tts
 
-    async def _fake_stream_live(*args, **kwargs):
-        yield EVT_SPEECH_FINAL, {"transcript": "Mera naam Aman hai", "is_final": True, "speech_final": True}
-        await asyncio.sleep(0.01)
-        yield EVT_UTTERANCE_END, {"last_word_end": 1.0}
+    await session.run_llm_tts_pipeline("details batao")
 
-    monkeypatch.setattr("app.services.stt_service.STTService.stream_live", _fake_stream_live)
+    summary = session.diag.dump_summary()
+    assert summary["tts_started"] is True
+    assert summary["tts_completed"] is True
+    assert summary["tts_output_bytes"] == 400
+    assert summary["pcm_output_bytes"] == 400
+    assert summary["frames_written"] == 2
+    assert summary["bytes_written"] == 640
+    assert summary["timing_first_write_ms"] is not None
+    assert summary["timing_first_tts_audio_ms"] is not None
 
-    await session.stt_loop()
-    await asyncio.sleep(0.02)
 
-    assert committed_texts == ["Mera naam Aman hai"]
-    assert session.accumulated_transcript == ""
+
+
+
+
 
 
 

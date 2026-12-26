@@ -9,13 +9,19 @@ class VoiceConfig(BaseSettings):
     ENABLE_BARGE_IN: bool = True
 
     # STT tuning
-    STT_ENDPOINTING_MS: int = 300          # Fast 300ms baseline endpointing
+    STT_ENDPOINTING_MS: int = 250          # Fast 250ms baseline endpointing
     STT_UTTERANCE_END_MS: int = 1000       # Deepgram UtteranceEnd trigger threshold
     STT_MODEL: str = "nova-2"              # nova-2 | nova-3
 
     # Turn commit tuning
-    TURN_COMMIT_CONNECTOR_WAIT_MS: int = 250   # Wait after trailing connectors before commit
-    TURN_COMMIT_SAFETY_NET_MS: int = 1000      # Safety net commit when speech_final does not fire
+    TURN_COMMIT_CONNECTOR_WAIT_MS: int = 300       # Wait after trailing connectors before commit
+    TURN_COMMIT_SAFETY_NET_MS: int = 550           # Safety net commit when speech_final does not fire
+    TURN_COMMIT_COMPLETE_FINAL_MS: int = 250       # Fast commit when EVT_FINAL ends with sentence punctuation
+    TURN_COMMIT_SPEECH_STARTED_REARM_MS: int = 450 # Short re-arm after SpeechStarted (cough/breath) with buffered acc
+    TURN_COMMIT_HARD_CAP_S: float = 1.0            # Max wait from first final before forced commit
+
+    # End-call graceful hangup tuning
+    END_CALL_GRACE_PERIOD_S: float = 2.0           # Caller-silence grace period after goodbye audio completes
 
     # LLM tuning
     OPENAI_MAX_OUTPUT_TOKENS: int = 120

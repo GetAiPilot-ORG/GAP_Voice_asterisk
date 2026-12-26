@@ -20,6 +20,7 @@ class OriginateResult(BaseModel):
     channel: str
     call_uuid: str
     masked_number: str
+    originate_outcome: str = "not_sent"  # "sent_accepted" | "not_sent" | "rejected" | "unknown"
     error: Optional[str] = None
     details: Dict[str, Any] = {}
 
@@ -108,6 +109,7 @@ class AsteriskOriginateService:
 
         reader = None
         writer = None
+        outcome = "not_sent"
         try:
             # 1. Connect to Asterisk AMI TCP Socket
             reader, writer = await asyncio.wait_for(
@@ -155,12 +157,15 @@ class AsteriskOriginateService:
             )
             writer.write(orig_cmd.encode("utf-8"))
             await writer.drain()
+            outcome = "unknown"
 
             orig_resp = await cls._read_ami_response(reader, action_id=orig_action_id, timeout=timeout)
             resp_status = orig_resp.get("response", "").lower()
             if resp_status != "success":
+                outcome = "rejected"
                 err_msg = orig_resp.get("message", f"AMI Originate rejected: {orig_resp}")
                 raise RuntimeError(f"AMI Originate failure: {err_msg}")
+            outcome = "sent_accepted"
 
             # 5. Logoff cleanly
             try:
@@ -179,17 +184,19 @@ class AsteriskOriginateService:
                 channel=channel,
                 call_uuid=call_uuid,
                 masked_number=masked,
+                originate_outcome=outcome,
                 details=orig_resp,
             )
 
         except Exception as e:
-            logger.warning(f"[AMI Originate] Failed for {call_uuid}: {e}")
+            logger.warning(f"[AMI Originate] Failed for {call_uuid} (outcome={outcome}): {e}")
             return OriginateResult(
                 success=False,
                 mode_used="ami",
                 channel=channel,
                 call_uuid=call_uuid,
                 masked_number=masked,
+                originate_outcome=outcome,
                 error=str(e),
             )
         finally:
@@ -343,7 +350,13 @@ class AsteriskOriginateService:
             )
             if res.success:
                 return res
-            logger.warning(f"[Originate Dispatch] AMI failed ({res.error}). Falling back to Callfile mode.")
+            if res.originate_outcome not in ("not_sent", "rejected"):
+                logger.warning(
+                    f"[Originate Dispatch] AMI outcome is '{res.originate_outcome}' ({res.error}); "
+                    f"NOT falling back to Callfile to avoid double-dialing."
+                )
+                return res
+            logger.warning(f"[Originate Dispatch] AMI failed ({res.originate_outcome}: {res.error}). Falling back to Callfile mode.")
             # Fallback to Callfile
             chosen_mode = "callfile"
 

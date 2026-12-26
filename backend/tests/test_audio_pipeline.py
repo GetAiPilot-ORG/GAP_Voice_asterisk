@@ -839,6 +839,101 @@ async def test_end_call_intent_graceful_hangup_and_cancel_on_speech():
 
 
 @pytest.mark.asyncio
+async def test_graceful_hangup_speech_started_pauses_and_rearms_while_real_words_cancel(caplog):
+    import logging
+    from unittest.mock import MagicMock
+    from app.services.asterisk_audiosocket import AsteriskVoiceSession
+
+    writer = MagicMock()
+    session = AsteriskVoiceSession(
+        call_uuid="aa7acf02-0000-0000-0000-000000000001",
+        reader=MagicMock(),
+        writer=writer,
+        context={},
+    )
+
+    # 1. SpeechStarted alone pauses and then re-arms -> closes writer after grace period
+    with caplog.at_level(logging.INFO):
+        session._schedule_graceful_hangup(grace_s=0.06)
+        await asyncio.sleep(0.02)
+        session._pause_pending_hangup(rearm_wait_s=0.05)
+        await asyncio.sleep(0.03)
+        # Still paused, not closed
+        writer.close.assert_not_called()
+        await asyncio.sleep(0.15)
+        writer.close.assert_called_once()
+        assert any("reason=speech_started" in r.message for r in caplog.records)
+        assert any("re-arming graceful hangup" in r.message for r in caplog.records)
+
+    # 2. SpeechStarted followed by real words cancels with logged reason -> writer NOT closed
+    writer.reset_mock()
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        session._schedule_graceful_hangup(grace_s=0.06)
+        await asyncio.sleep(0.01)
+        session._pause_pending_hangup(rearm_wait_s=0.06)
+        await asyncio.sleep(0.02)
+        session._cancel_pending_hangup(reason="caller_speech:interim:'ek minute ruko'")
+        await asyncio.sleep(0.15)
+        writer.close.assert_not_called()
+        assert any("reason=caller_speech:interim:'ek minute ruko'" in r.message for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_turnsm_complete_speech_final_past_hard_cap_is_not_labelled_hard_cap(monkeypatch):
+    import time
+    from unittest.mock import MagicMock
+    from app.services import asterisk_audiosocket as mod
+    from app.services.stt_service import EVT_FINAL, EVT_SPEECH_FINAL
+
+    monkeypatch.setattr(mod.voice_cfg, "TURN_COMMIT_HARD_CAP_S", 0.05)
+
+    committed = []
+
+    class FakeSTTService:
+        def __init__(self, api_key: str = ""):
+            pass
+
+        async def stream_live(self, **kwargs):
+            yield EVT_FINAL, {"transcript": "mujhe apni company ke liye"}
+            await asyncio.sleep(0.08)
+            yield EVT_SPEECH_FINAL, {"transcript": "ek website banwani hai"}
+            await asyncio.sleep(0.05)
+
+    monkeypatch.setattr(mod, "STTService", FakeSTTService)
+
+    session = mod.AsteriskVoiceSession(
+        call_uuid="00000000-0000-0000-0000-000000000049",
+        reader=MagicMock(),
+        writer=MagicMock(),
+        context={},
+    )
+
+    async def fake_pipeline(text: str, is_greeting: bool = False):
+        committed.append((text, session.last_commit_path))
+
+    session.run_llm_tts_pipeline = fake_pipeline
+
+    await session.stt_loop()
+    assert committed == [("mujhe apni company ke liye ek website banwani hai", "speech_final")]
+
+
+def test_resolve_voice_llm_model_override_precedence(monkeypatch):
+    from app import voice_config as vc
+
+    monkeypatch.setattr(vc.voice_cfg, "OPENAI_VOICE_MODEL", "gpt-4o-mini")
+    monkeypatch.setattr(vc.voice_cfg, "OPENAI_VOICE_MODEL_OVERRIDE", None)
+    assert vc.resolve_voice_llm_model("gpt-4o") == "gpt-4o"
+    assert vc.resolve_voice_llm_model("") == "gpt-4o-mini"
+
+    monkeypatch.setattr(vc.voice_cfg, "OPENAI_VOICE_MODEL_OVERRIDE", "gpt-4.1-mini")
+    assert vc.resolve_voice_llm_model("gpt-4o") == "gpt-4.1-mini"
+
+
+
+
+
+@pytest.mark.asyncio
 async def test_streaming_response_audio_updates_media_diagnostics():
     from unittest.mock import AsyncMock, MagicMock
     from app.services.asterisk_audiosocket import AsteriskVoiceSession

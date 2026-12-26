@@ -1,3 +1,4 @@
+from typing import Optional
 from pydantic_settings import BaseSettings
 
 
@@ -18,6 +19,7 @@ class VoiceConfig(BaseSettings):
     TURN_COMMIT_SAFETY_NET_MS: int = 550           # Safety net commit when speech_final does not fire
     TURN_COMMIT_COMPLETE_FINAL_MS: int = 250       # Fast commit when EVT_FINAL ends with sentence punctuation
     TURN_COMMIT_SPEECH_STARTED_REARM_MS: int = 450 # Short re-arm after SpeechStarted (cough/breath) with buffered acc
+    TURN_COMMIT_INTERIM_FALLBACK_MS: int = 1500    # Commit latest interim if no final/speech_final arrives within 1.5s
     TURN_COMMIT_HARD_CAP_S: float = 1.0            # Max wait from first final before forced commit
 
     # End-call graceful hangup tuning
@@ -26,6 +28,7 @@ class VoiceConfig(BaseSettings):
     # LLM tuning
     OPENAI_MAX_OUTPUT_TOKENS: int = 120
     OPENAI_VOICE_MODEL: str = "gpt-4o-mini"
+    OPENAI_VOICE_MODEL_OVERRIDE: Optional[str] = None  # Env override for A/B testing LLM models without DB changes
     VOICE_SYSTEM_PREFIX: str = (
         "Reply briefly and naturally for a phone/voice conversation. "
         "Keep the first sentence under 15 words."
@@ -47,3 +50,11 @@ class VoiceConfig(BaseSettings):
 
 
 voice_cfg = VoiceConfig()
+
+
+def resolve_voice_llm_model(agent_model: Optional[str] = None) -> str:
+    """Resolve active LLM model: env override takes precedence over agent DB config, then default."""
+    override = (voice_cfg.OPENAI_VOICE_MODEL_OVERRIDE or "").strip()
+    if override:
+        return override
+    return (agent_model or "").strip() or voice_cfg.OPENAI_VOICE_MODEL

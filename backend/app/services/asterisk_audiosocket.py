@@ -42,7 +42,7 @@ from app.utils.audio_telephony import (
     mask_phone_number
 )
 from app.utils.audio_conversion import ensure_pcm16_mono_8khz, chunk_pcm_for_telephony
-from app.voice_config import voice_cfg
+from app.voice_config import voice_cfg, resolve_voice_llm_model
 from app.core.logging_config import get_structured_logger
 from app.api.v1.diagnostics import diagnostics
 
@@ -379,6 +379,111 @@ class AsteriskVoiceSession:
 
         self.turn_commit_task = asyncio.create_task(_commit_job())
 
+    @staticmethod
+    def _normalize_for_dedupe(text: str) -> str:
+        return re.sub(r'\s+', ' ', (text or "").strip().lower())
+
+    @classmethod
+    def _combine_acc_and_interim(cls, acc: str, interim: str) -> str:
+        acc_clean = (acc or "").strip()
+        int_clean = (interim or "").strip()
+        if not acc_clean:
+            return int_clean
+        if not int_clean:
+            return acc_clean
+        if int_clean.lower().startswith(acc_clean.lower()):
+            return int_clean
+        return f"{acc_clean} {int_clean}"
+
+    def _cancel_interim_commit(self, clear_text: bool = True) -> None:
+        if self._interim_commit_task and not self._interim_commit_task.done():
+            self._interim_commit_task.cancel()
+        self._interim_commit_task = None
+        if clear_text:
+            self._pending_interim_text = ""
+
+    def _schedule_interim_commit(self, wait_s: Optional[float] = None) -> None:
+        """Restart the fallback timer for the latest interim text."""
+        self._cancel_interim_commit(clear_text=False)
+        delay_s = voice_cfg.TURN_COMMIT_INTERIM_FALLBACK_MS / 1000.0 if wait_s is None else wait_s
+
+        async def _interim_commit_job():
+            try:
+                if delay_s > 0:
+                    await asyncio.sleep(delay_s)
+                if self.is_speaking():
+                    logger.debug("[TurnSM] Skipping interim_fallback commit because agent is speaking")
+                    return
+                interim_text = self._pending_interim_text.strip()
+                if not interim_text:
+                    return
+                text = self._combine_acc_and_interim(self.accumulated_transcript, interim_text)
+                if not text:
+                    return
+                # Cancel any competing commit timer and clear buffers before awaiting
+                if self.turn_commit_task and not self.turn_commit_task.done():
+                    self.turn_commit_task.cancel()
+                    self.turn_commit_task = None
+                self._pending_interim_text = ""
+                self.accumulated_transcript = ""
+                self.first_final_time = 0.0
+                self.turn_state = 'COMMITTED'
+                self.turn_commit_timestamp = time.time()
+                self.t_commit_mono = time.monotonic()
+                self.last_commit_path = "interim_fallback"
+                self._last_interim_committed_text = self._normalize_for_dedupe(text)
+                self._last_interim_committed_mono = self.t_commit_mono
+                logger.info(
+                    f"[TurnSM] Turn COMMITTED via interim_fallback (after {int(delay_s*1000)}ms wait): '{text}'"
+                )
+                await self.cancel_llm_tts()
+                self.llm_tts_task = asyncio.create_task(
+                    self.run_llm_tts_pipeline(text)
+                )
+            except asyncio.CancelledError:
+                pass
+            except Exception as e:
+                logger.error(f"[TurnSM] Error in _interim_commit_job: {e}", exc_info=True)
+
+        self._interim_commit_task = asyncio.create_task(_interim_commit_job())
+
+    def _strip_interim_committed_overlap(self, clean_text: str, window_s: float = 5.0) -> Optional[str]:
+        """
+        Compare a late final/speech_final against the last interim_fallback commit.
+        - True duplicate -> return None (suppress duplicate reply).
+        - Already-committed prefix + new words -> return ONLY the new suffix words.
+        - Unrelated text -> return clean_text unchanged.
+        """
+        if not self._last_interim_committed_text or self._last_interim_committed_mono <= 0.0:
+            return clean_text
+        if (time.monotonic() - self._last_interim_committed_mono) > window_s:
+            self._last_interim_committed_text = ""
+            self._last_interim_committed_mono = 0.0
+            return clean_text
+        cand = self._normalize_for_dedupe(clean_text)
+        last = self._last_interim_committed_text
+        if not cand:
+            return None
+        if cand == last or last.startswith(cand):
+            return None
+        # Handle late final extending only the final character(s) of the same utterance (e.g. "bata" -> "batao")
+        cand_words = cand.split()
+        last_words = last.split()
+        if len(cand_words) == len(last_words) and cand_words[:-1] == last_words[:-1]:
+            if cand_words[-1].startswith(last_words[-1]) or last_words[-1].startswith(cand_words[-1]):
+                return None
+        # Word-boundary prefix match: keep only the new extra words that were NOT in the interim commit
+        if len(cand_words) > len(last_words) and cand_words[:len(last_words)] == last_words:
+            orig_words = clean_text.split()
+            suffix = " ".join(orig_words[len(last_words):]).strip()
+            self._last_interim_committed_text = ""
+            self._last_interim_committed_mono = 0.0
+            return suffix or None
+        # Genuinely different utterance arrived -> clear interim dedupe state
+        self._last_interim_committed_text = ""
+        self._last_interim_committed_mono = 0.0
+        return clean_text
+
     def _record_diag_frame_written(self, nbytes: int) -> None:
         """Record an outgoing AudioSocket PCM frame in per-call media diagnostics."""
         if not self.diag:
@@ -461,8 +566,10 @@ class AsteriskVoiceSession:
 
     def _schedule_graceful_hangup(self, grace_s: Optional[float] = None) -> None:
         """Schedule hangup after goodbye audio finishes and caller stays silent for grace_s."""
-        self._cancel_pending_hangup()
+        self._cancel_pending_hangup(reason="reschedule")
         wait_s = voice_cfg.END_CALL_GRACE_PERIOD_S if grace_s is None else grace_s
+        self._pending_hangup_grace_s = wait_s
+        self._pending_hangup_paused = False
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -470,12 +577,65 @@ class AsteriskVoiceSession:
         logger.info(f"[EndCall] Scheduling graceful hangup in {wait_s:.2f}s for call {self.call_uuid}")
         self._pending_hangup_task = loop.create_task(self._graceful_hangup_job(wait_s))
 
-    def _cancel_pending_hangup(self) -> None:
+    def _pause_pending_hangup(self, rearm_wait_s: Optional[float] = None) -> None:
+        """Pause a pending hangup on SpeechStarted; re-arm if no real words arrive."""
+        has_active_task = self._pending_hangup_task is not None and not self._pending_hangup_task.done()
+        if not has_active_task and not self._pending_hangup_paused:
+            return
+        if has_active_task:
+            self._pending_hangup_task.cancel()
+            self._pending_hangup_task = None
+        self._pending_hangup_paused = True
+        if self._hangup_pause_rearm_task and not self._hangup_pause_rearm_task.done():
+            self._hangup_pause_rearm_task.cancel()
+        wait_s = (
+            voice_cfg.TURN_COMMIT_SPEECH_STARTED_REARM_MS / 1000.0
+            if rearm_wait_s is None
+            else rearm_wait_s
+        )
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        logger.info(
+            f"[EndCall] Paused pending graceful hangup (reason=speech_started) for call {self.call_uuid}; "
+            f"re-arming in {wait_s:.2f}s if no real words arrive"
+        )
+        self._hangup_pause_rearm_task = loop.create_task(self._hangup_pause_rearm_job(wait_s))
+
+    async def _hangup_pause_rearm_job(self, wait_s: float) -> None:
+        try:
+            if wait_s > 0:
+                await asyncio.sleep(wait_s)
+            if not self._pending_hangup_paused:
+                return
+            if self.is_speaking() or self.accumulated_transcript.strip():
+                self._cancel_pending_hangup(reason="caller_resumed_during_pause")
+                return
+            logger.info(
+                f"[EndCall] No real words after SpeechStarted pause; re-arming graceful hangup "
+                f"in {self._pending_hangup_grace_s:.2f}s for call {self.call_uuid}"
+            )
+            self._schedule_graceful_hangup(self._pending_hangup_grace_s)
+        except asyncio.CancelledError:
+            return
+
+    def _cancel_pending_hangup(self, reason: str = "unspecified") -> None:
         """Cancel a pending post-goodbye hangup if the caller resumes speaking."""
+        cancelled_any = False
         if self._pending_hangup_task and not self._pending_hangup_task.done():
             self._pending_hangup_task.cancel()
-            logger.info(f"[EndCall] Cancelled pending graceful hangup for call {self.call_uuid}")
+            cancelled_any = True
+        if self._hangup_pause_rearm_task and not self._hangup_pause_rearm_task.done():
+            self._hangup_pause_rearm_task.cancel()
+            cancelled_any = True
+        if self._pending_hangup_paused:
+            cancelled_any = True
         self._pending_hangup_task = None
+        self._hangup_pause_rearm_task = None
+        self._pending_hangup_paused = False
+        if cancelled_any and reason != "reschedule":
+            logger.info(f"[EndCall] Cancelled pending graceful hangup for call {self.call_uuid} (reason={reason})")
 
     async def _graceful_hangup_job(self, grace_s: float) -> None:
         try:
@@ -533,6 +693,10 @@ class AsteriskVoiceSession:
         self.turn_state = 'LISTENING'    # State machine: LISTENING -> POSSIBLE_END -> COMMITTED
         self.accumulated_transcript = ""
         self.turn_commit_task = None
+        self._pending_interim_text = ""
+        self._interim_commit_task = None
+        self._last_interim_committed_text = ""
+        self._last_interim_committed_mono = 0.0
         self.first_final_time = 0.0
         self.turn_commit_timestamp = 0.0
         self.t_speech_final = 0.0
@@ -541,6 +705,9 @@ class AsteriskVoiceSession:
         self._silence_caller_spoke_mono = 0.0
         self._silence_timeout_s = 3.0
         self._pending_hangup_task: Optional[asyncio.Task] = None
+        self._pending_hangup_grace_s: float = voice_cfg.END_CALL_GRACE_PERIOD_S
+        self._pending_hangup_paused: bool = False
+        self._hangup_pause_rearm_task: Optional[asyncio.Task] = None
         self._end_call_reason: Optional[str] = None
         self.t_speech_final_mono = 0.0
         self.t_commit_mono = 0.0
@@ -1362,7 +1529,7 @@ class AsteriskVoiceSession:
         # could fire before playback_worker has registered chunk_queues[0].
         # ----------------------------------------------------------------
         llm = self.llm_service
-        model = self.config.get('model') or voice_cfg.OPENAI_VOICE_MODEL
+        model = resolve_voice_llm_model(self.config.get('model'))
         logger.info(f'[Pipeline] OpenAI request -> model={model}, max_tokens={voice_cfg.OPENAI_MAX_OUTPUT_TOKENS}')
 
         assistant_appended = False
@@ -2001,7 +2168,7 @@ class AsteriskVoiceSession:
                 utterance_end_ms=voice_cfg.STT_UTTERANCE_END_MS,
             ):
                 if event_type == EVT_SPEECH_STARTED:
-                    self._cancel_pending_hangup()
+                    self._pause_pending_hangup()
                     if self.turn_commit_task and not self.turn_commit_task.done():
                         self.turn_commit_task.cancel()
                         self.turn_commit_task = None
@@ -2030,7 +2197,7 @@ class AsteriskVoiceSession:
                         continue
 
                     logger.info(f"[STT] Event {event_type}: '{transcript}' (speaking={self.is_speaking()}, greeting_active={self.greeting_active})")
-                    self._cancel_pending_hangup()
+                    self._cancel_pending_hangup(reason=f"caller_speech:{event_type}:'{transcript[:40]}'")
                     if not self.is_speaking():
                         self._arm_silence_watchdog()
 
@@ -2122,8 +2289,13 @@ class AsteriskVoiceSession:
                             self.turn_commit_task = None
                             logger.info(f"[TurnSM] User speech resumed during pause, commit cancelled. Interim: '{transcript}'")
                         self.turn_state = 'LISTENING'
+                        self._pending_interim_text = clean_text
+                        self._schedule_interim_commit()
 
                     elif event_type in (EVT_SPEECH_FINAL, EVT_FINAL):
+                        # Any real final supersedes the pending interim fallback timer
+                        self._cancel_interim_commit(clear_text=True)
+
                         if event_type == EVT_SPEECH_FINAL:
                             self.t_speech_final = time.time()
                             self.t_speech_final_mono = time.monotonic()
@@ -2135,6 +2307,21 @@ class AsteriskVoiceSession:
                                 self._schedule_commit(0.0, commit_path="speech_final_empty_acc")
                             continue
 
+                        # Suppress true duplicate late final/speech_final, or strip already-committed prefix
+                        if not self.accumulated_transcript.strip() and self._last_interim_committed_text:
+                            resolved_text = self._strip_interim_committed_overlap(clean_text)
+                            if resolved_text is None:
+                                logger.info(
+                                    f"[TurnSM] Suppressing duplicate late {event_type} after interim_fallback commit: '{clean_text}'"
+                                )
+                                continue
+                            if resolved_text != clean_text:
+                                logger.info(
+                                    f"[TurnSM] Stripped already-committed interim prefix from late {event_type}: "
+                                    f"'{clean_text}' -> '{resolved_text}'"
+                                )
+                                clean_text = resolved_text
+
                         self.turn_state = 'POSSIBLE_END'
                         if self.accumulated_transcript:
                             self.accumulated_transcript += " " + clean_text
@@ -2144,19 +2331,24 @@ class AsteriskVoiceSession:
 
                         # Hard cap: max TURN_COMMIT_HARD_CAP_S wait after first final
                         hard_cap_s = voice_cfg.TURN_COMMIT_HARD_CAP_S
-                        if time.time() - self.first_final_time >= hard_cap_s:
-                            logger.info(f"[TurnSM] Hard cap ({hard_cap_s:.1f}s) reached since first final -> immediate commit")
-                            self._schedule_commit(0.0, commit_path="hard_cap_1_0s")
-                        elif event_type == EVT_SPEECH_FINAL:
+                        hard_cap_hit = (time.time() - self.first_final_time) >= hard_cap_s
+                        if event_type == EVT_SPEECH_FINAL:
                             acc_words = self.accumulated_transcript.split()
                             last_w = acc_words[-1].lower() if acc_words else ""
                             if last_w in self.TRAILING_CONNECTORS:
-                                wait_s = voice_cfg.TURN_COMMIT_CONNECTOR_WAIT_MS / 1000.0
-                                logger.info(f"[TurnSM] Trailing connector '{last_w}' on SPEECH_FINAL, pausing {int(wait_s*1000)}ms")
-                                self._schedule_commit(wait_s, commit_path="speech_final_connector")
+                                if hard_cap_hit:
+                                    logger.info(f"[TurnSM] Hard cap ({hard_cap_s:.1f}s) reached on trailing connector '{last_w}' -> immediate commit")
+                                    self._schedule_commit(0.0, commit_path="hard_cap_1_0s")
+                                else:
+                                    wait_s = voice_cfg.TURN_COMMIT_CONNECTOR_WAIT_MS / 1000.0
+                                    logger.info(f"[TurnSM] Trailing connector '{last_w}' on SPEECH_FINAL, pausing {int(wait_s*1000)}ms")
+                                    self._schedule_commit(wait_s, commit_path="speech_final_connector")
                             else:
                                 logger.info("[TurnSM] SPEECH_FINAL on complete utterance -> immediate commit")
                                 self._schedule_commit(0.0, commit_path="speech_final")
+                        elif hard_cap_hit:
+                            logger.info(f"[TurnSM] Hard cap ({hard_cap_s:.1f}s) reached since first final -> immediate commit")
+                            self._schedule_commit(0.0, commit_path="hard_cap_1_0s")
                         elif event_type == EVT_FINAL:
                             completion, _ = self._evaluate_turn_completion(transcript)
                             if completion == "complete":
@@ -2276,7 +2468,8 @@ class AsteriskVoiceSession:
         Shutdown hooks clearing active connections and background pipeline tasks.
         """
         logger.info(f'[AsteriskVoiceSession] Performing cleanup for call {self.call_uuid}')
-        self._cancel_pending_hangup()
+        self._cancel_pending_hangup(reason="cleanup")
+        self._cancel_interim_commit(clear_text=True)
         self._disarm_silence_watchdog()
         if self.stt_task and not self.stt_task.done():
             self.stt_task.cancel()

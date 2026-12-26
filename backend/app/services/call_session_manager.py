@@ -254,21 +254,40 @@ class CallSessionManager:
                     "estimated_cost": estimated_cost
                 }).eq("call_uuid", call_uuid).execute()
 
-                # Save cost breakdown in call_usage table
+                # Save cost breakdown in call_usage table using valid schema columns
                 if cost_data:
-                    cost_data["call_id"] = call_uuid
-                    cost_data["cost_status"] = "final"
-                    cost_data["cost_finalized_at"] = datetime.now(timezone.utc).isoformat()
+                    stt_sec = float(cost_data.get("stt_audio_seconds") or duration or 0.0)
+                    usage_payload = {
+                        "call_id": call_uuid,
+                        "workspace_id": context.get("workspace_id"),
+                        "agent_id": context.get("agent_id"),
+                        "duration_seconds": int(cost_data.get("duration_seconds") or duration or 0),
+                        "stt_minutes": round(stt_sec / 60.0, 4),
+                        "stt_cost_inr": cost_data.get("stt_cost_inr", 0.0),
+                        "tts_characters": int(cost_data.get("tts_characters") or 0),
+                        "tts_cost_inr": cost_data.get("tts_cost_inr", 0.0),
+                        "llm_input_tokens": int(cost_data.get("llm_input_tokens") or 0),
+                        "llm_output_tokens": int(cost_data.get("llm_output_tokens") or 0),
+                        "llm_cost_inr": cost_data.get("llm_cost_inr", 0.0),
+                        "telephony_cost_inr": cost_data.get("telephony_cost_inr", 0.0),
+                        "total_cost_inr": cost_data.get("total_cost_inr", 0.0),
+                        "cost_status": "final",
+                        "cost_finalized_at": datetime.now(timezone.utc).isoformat(),
+                    }
                     try:
-                        db.table("call_usage").upsert(cost_data, on_conflict="call_id").execute()
+                        db.table("call_usage").upsert(usage_payload, on_conflict="call_id").execute()
                     except Exception as usage_err:
-                        # Fallback if credits_used is not in the call_usage schema cache
-                        if "credits_used" in cost_data:
-                            safe_cost_data = {k: v for k, v in cost_data.items() if k != "credits_used"}
-                            try:
-                                db.table("call_usage").upsert(safe_cost_data, on_conflict="call_id").execute()
-                            except Exception:
-                                pass
+                        err_body = getattr(usage_err, "message", None) or str(usage_err)
+                        logger.warning(f"[CallSessionManager] call_usage upsert failed for {call_uuid}: {err_body}")
+                        # Fallback if call_id lacks a UNIQUE constraint in call_usage
+                        try:
+                            existing_u = db.table("call_usage").select("id").eq("call_id", call_uuid).limit(1).execute()
+                            if existing_u.data:
+                                db.table("call_usage").update(usage_payload).eq("id", existing_u.data[0]["id"]).execute()
+                            else:
+                                db.table("call_usage").insert(usage_payload).execute()
+                        except Exception as fallback_err:
+                            logger.error(f"[CallSessionManager] call_usage fallback failed for {call_uuid}: {fallback_err}")
 
                 # Update workspace monthly usage counter
                 workspace_id = context.get("workspace_id")

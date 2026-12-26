@@ -5,6 +5,7 @@ from collections import OrderedDict
 # Global in-memory LRU cache for synthesized greetings: (agent_id, voice_id, language, text_hash) -> pcm_8k
 _GREETING_CACHE: OrderedDict[tuple, bytes] = OrderedDict()
 _GREETING_CACHE_MAX_SIZE = 100
+_CALL_MESSAGES_HAS_LATENCY_COLS: Optional[bool] = None
 import asyncio
 import json
 import logging
@@ -1071,6 +1072,7 @@ class AsteriskVoiceSession:
             total_playback_ms: Optional[int] = None
         ):
             """DB write - runs in a thread, records start time at pipeline trigger and turn latency metrics."""
+            global _CALL_MESSAGES_HAS_LATENCY_COLS
             try:
                 db = get_supabase_client()
                 base_payload = {
@@ -1083,6 +1085,10 @@ class AsteriskVoiceSession:
                 }
                 if total_playback_ms is not None:
                     base_payload['duration_ms'] = total_playback_ms
+
+                if _CALL_MESSAGES_HAS_LATENCY_COLS is False:
+                    db.table('call_messages').insert(base_payload).execute()
+                    return
 
                 payload = dict(base_payload)
                 if llm_first_token_ms is not None:
@@ -1097,9 +1103,14 @@ class AsteriskVoiceSession:
                 try:
                     db.table('call_messages').insert(payload).execute()
                 except Exception as col_err:
-                    # Fallback when optional turn-latency columns are not present in call_messages schema
+                    err_body = getattr(col_err, 'message', None) or str(col_err)
                     if payload != base_payload:
-                        logger.debug(f'[Pipeline] Retrying assistant message insert without optional latency columns: {col_err}')
+                        logger.warning(
+                            f'[Pipeline] call_messages insert returned error ({err_body}); '
+                            f'falling back to base payload without optional latency columns'
+                        )
+                        if 'PGRST204' in err_body or 'column' in err_body.lower():
+                            _CALL_MESSAGES_HAS_LATENCY_COLS = False
                         db.table('call_messages').insert(base_payload).execute()
                     else:
                         raise

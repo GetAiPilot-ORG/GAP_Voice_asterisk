@@ -325,3 +325,46 @@ def test_speech_chunker_avoids_splitting_before_last_words():
     long_chunks = _chunk_sentence(long_ex, is_first=True)
     assert len(long_chunks) == 2
     assert long_chunks[0].endswith(",")
+
+
+def test_call_usage_upsert_omits_non_schema_fields_and_logs_errors(caplog):
+    import logging
+    from unittest.mock import MagicMock, patch
+    from app.services.call_session_manager import CallSessionManager
+
+    csm = CallSessionManager()
+    csm.active_calls["uuid-usage-1"] = {
+        "call_uuid": "uuid-usage-1",
+        "workspace_id": "ws-1",
+        "agent_id": "ag-1",
+        "status": "in_progress",
+        "started_at": "2026-12-24T10:00:00+00:00",
+        "direction": "inbound",
+    }
+
+    mock_db = MagicMock()
+    captured = {}
+
+    def _capture_upsert(payload, on_conflict=None):
+        captured["payload"] = payload
+        m = MagicMock()
+        m.execute.side_effect = RuntimeError("PGRST204: some error body")
+        return m
+
+    mock_db.table.return_value.upsert.side_effect = _capture_upsert
+    mock_db.table.return_value.select.return_value.eq.return_value.limit.return_value.execute.return_value.data = []
+
+    with patch("app.services.call_session_manager.get_supabase_client", return_value=mock_db), \
+         patch("app.services.call_admission_control.release_call_reservation"), \
+         caplog.at_level(logging.WARNING):
+        import asyncio
+        # Run end_call inside an event loop so asyncio.to_thread executes
+        async def _run():
+            csm.end_call("uuid-usage-1", "hangup")
+            await asyncio.sleep(0.1)
+        asyncio.run(_run())
+
+    assert "credits_used" not in captured["payload"]
+    assert "stt_audio_seconds" not in captured["payload"]
+    assert "stt_minutes" in captured["payload"]
+    assert "PGRST204: some error body" in caplog.text

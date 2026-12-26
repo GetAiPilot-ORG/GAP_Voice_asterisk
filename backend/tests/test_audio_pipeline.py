@@ -565,6 +565,7 @@ async def test_turnsm_speech_started_cancels_final_then_commits_once(monkeypatch
     from app.services.stt_service import EVT_FINAL, EVT_SPEECH_STARTED, EVT_UTTERANCE_END
 
     monkeypatch.setattr(mod.voice_cfg, "TURN_COMMIT_SAFETY_NET_MS", 80)
+    monkeypatch.setattr(mod.voice_cfg, "TURN_COMMIT_SPEECH_STARTED_REARM_MS", 80)
 
     committed = []
 

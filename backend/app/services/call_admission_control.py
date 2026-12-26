@@ -533,9 +533,9 @@ async def run_live_call_monitor(call_uuid: str, session_hangup_fn) -> None:
             if not redis_client:
                 continue
 
-            # Read reservation details
+            # Read reservation details off the event loop
             res_key = f"call:{call_uuid}:reservation"
-            r_data = redis_client.get(res_key)
+            r_data = await asyncio.to_thread(redis_client.get, res_key)
             if not r_data:
                 logger.debug(f"[CAC Monitor] No reservation key found for {call_uuid}. Terminating monitor.")
                 break

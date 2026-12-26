@@ -193,6 +193,63 @@ def _pad_pcm_frame_320(chunk: bytes) -> bytes:
     return chunk
 
 
+_END_CALL_TAG_RE = re.compile(r'\[END_CALL\]', re.IGNORECASE)
+_END_CALL_TAG_CANONICAL = "[END_CALL]"
+
+_ASSISTANT_GOODBYE_PHRASES = (
+    "goodbye",
+    "bye",
+    "alvida",
+    "have a great day",
+    "have a nice day",
+    "aapka din shubh",
+    "take care",
+)
+
+_CALLER_CLOSE_PHRASES = (
+    "bye",
+    "goodbye",
+    "alvida",
+    "no thanks",
+    "no thank you",
+    "nahi bas",
+    "bas itna",
+    "nothing else",
+    "that's all",
+    "thats all",
+    "aur kuch nahi",
+    "ok bye",
+    "theek hai bye",
+)
+
+
+def strip_end_call_tag(text: str) -> tuple[str, bool]:
+    """Strip any structured [END_CALL] marker from text and return (clean_text, had_tag)."""
+    if not text:
+        return "", False
+    cleaned, count = _END_CALL_TAG_RE.subn("", text)
+    if count > 0:
+        cleaned = re.sub(r'\s+', ' ', cleaned).strip()
+    return cleaned, count > 0
+
+
+def detect_end_call_intent(assistant_text: str, user_text: str = "") -> bool:
+    """
+    Detect structured end-call intent safely:
+    1. True if assistant emitted explicit [END_CALL] tag.
+    2. Conservative fallback: True only if BOTH assistant has a farewell phrase
+       AND caller expressed a clear close/goodbye.
+    """
+    cleaned_assistant, had_tag = strip_end_call_tag(assistant_text or "")
+    if had_tag:
+        return True
+    a_low = cleaned_assistant.lower()
+    u_low = (user_text or "").lower()
+    assistant_says_bye = any(re.search(rf'\b{re.escape(p)}\b', a_low) for p in _ASSISTANT_GOODBYE_PHRASES)
+    caller_closes = any(re.search(rf'\b{re.escape(p)}\b', u_low) for p in _CALLER_CLOSE_PHRASES)
+    return assistant_says_bye and caller_closes
+
+
 class CallMediaDiagnostics:
     """Per-call structured diagnostics for telephony AudioSocket media path verification."""
     def __init__(self, call_uuid: str):
@@ -381,6 +438,42 @@ class AsteriskVoiceSession:
         except asyncio.CancelledError:
             return
 
+    def _schedule_graceful_hangup(self, grace_s: Optional[float] = None) -> None:
+        """Schedule hangup after goodbye audio finishes and caller stays silent for grace_s."""
+        self._cancel_pending_hangup()
+        wait_s = voice_cfg.END_CALL_GRACE_PERIOD_S if grace_s is None else grace_s
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        logger.info(f"[EndCall] Scheduling graceful hangup in {wait_s:.2f}s for call {self.call_uuid}")
+        self._pending_hangup_task = loop.create_task(self._graceful_hangup_job(wait_s))
+
+    def _cancel_pending_hangup(self) -> None:
+        """Cancel a pending post-goodbye hangup if the caller resumes speaking."""
+        if self._pending_hangup_task and not self._pending_hangup_task.done():
+            self._pending_hangup_task.cancel()
+            logger.info(f"[EndCall] Cancelled pending graceful hangup for call {self.call_uuid}")
+        self._pending_hangup_task = None
+
+    async def _graceful_hangup_job(self, grace_s: float) -> None:
+        try:
+            if grace_s > 0:
+                await asyncio.sleep(grace_s)
+            if self.is_speaking() or self.accumulated_transcript.strip():
+                logger.info(f"[EndCall] Skipping hangup: call resumed (speaking={self.is_speaking()})")
+                return
+            logger.info(f"[EndCall] Goodbye completed and caller silent for {grace_s:.2f}s; closing call {self.call_uuid}")
+            self._end_call_reason = "agent_goodbye"
+            if self.diag:
+                self.diag.session_cleanup_reason = "agent_goodbye"
+            try:
+                self.writer.close()
+            except Exception:
+                pass
+        except asyncio.CancelledError:
+            return
+
     def __init__(
         self,
         reader: asyncio.StreamReader,
@@ -426,6 +519,8 @@ class AsteriskVoiceSession:
         self._silence_watchdog_task = None
         self._silence_caller_spoke_mono = 0.0
         self._silence_timeout_s = 3.0
+        self._pending_hangup_task: Optional[asyncio.Task] = None
+        self._end_call_reason: Optional[str] = None
         self.t_speech_final_mono = 0.0
         self.t_commit_mono = 0.0
         self.t_tts_first_byte_mono = 0.0
@@ -602,7 +697,8 @@ class AsteriskVoiceSession:
                 "(everyday spoken Hindi mixed with common English words like website, ads, plan, price, demo, call — NOT pure/formal Hindi). "
                 "Maximum 20 words per reply. First sentence under 12 words. One idea per reply. "
                 "Never read lists or full price tables unless the caller asks; summarize and offer details. "
-                "Keep replies brief, direct, and conversational."
+                "Keep replies brief, direct, and conversational. "
+                "When the caller clearly says goodbye or confirms they need nothing else, give a brief warm goodbye and append [END_CALL] at the very end."
             )
         else:
             voice_prefix = (
@@ -610,7 +706,8 @@ class AsteriskVoiceSession:
                 "Maximum 20 words per reply. First sentence under 12 words. One idea per reply. "
                 "Never read lists or full price tables unless the caller asks; summarize and offer details. "
                 "Use natural spoken language. Never generate paragraphs for voice calls. "
-                "Keep replies brief, direct, and conversational."
+                "Keep replies brief, direct, and conversational. "
+                "When the caller clearly says goodbye or confirms they need nothing else, give a brief warm goodbye and append [END_CALL] at the very end."
             )
 
         full = f"{voice_prefix}\n\n{base}"
@@ -1342,7 +1439,11 @@ class AsteriskVoiceSession:
                     )
 
                 self.set_state('idle')
+                should_end_call = (not is_greeting) and detect_end_call_intent(full_response, transcript)
+                full_response, _ = strip_end_call_tag(full_response)
                 self.messages.append({'role': 'assistant', 'content': full_response})
+                if should_end_call and not self.barge_in_event.is_set() and self.generation_id == current_gen:
+                    self._schedule_graceful_hangup()
                 elapsed = int((time.time() - pipeline_start) * 1000)
                 logger.info(f'[Pipeline] COMPLETED {pipeline_type.upper()} in {elapsed}ms for call {self.call_uuid}')
 
@@ -1406,6 +1507,7 @@ class AsteriskVoiceSession:
                 # 1. LLM Reader Task
                 async def llm_reader():
                     nonlocal first_token_logged, full_response, llm_first_token_time, t_llm_first_token_mono
+                    tag_buf = ""
                     try:
                         llm_stream = llm.generate_stream(
                             system_prompt=self._build_system_prompt(),
@@ -1425,7 +1527,33 @@ class AsteriskVoiceSession:
                                 logger.info(f'[Pipeline] LLM First Token Time: {int((llm_first_token_time - pipeline_start) * 1000)}ms')
 
                             full_response += token
-                            await token_queue.put(token)
+                            # Buffer potential split [END_CALL] tokens so the tag is never spoken aloud
+                            combined = tag_buf + token
+                            if _END_CALL_TAG_CANONICAL in combined.upper():
+                                before, _, after = combined.partition("[")
+                                if before:
+                                    await token_queue.put(before)
+                                cleaned_after, _ = strip_end_call_tag("[" + after)
+                                if cleaned_after:
+                                    await token_queue.put(cleaned_after)
+                                tag_buf = ""
+                            elif "[" in combined:
+                                idx_br = combined.rfind("[")
+                                tail = combined[idx_br:]
+                                if _END_CALL_TAG_CANONICAL.startswith(tail.upper()):
+                                    if idx_br > 0:
+                                        await token_queue.put(combined[:idx_br])
+                                    tag_buf = tail
+                                else:
+                                    await token_queue.put(combined)
+                                    tag_buf = ""
+                            else:
+                                await token_queue.put(combined)
+                                tag_buf = ""
+                        if tag_buf:
+                            cleaned_tail, _ = strip_end_call_tag(tag_buf)
+                            if cleaned_tail:
+                                await token_queue.put(cleaned_tail)
                     finally:
                         await token_queue.put(None)
 
@@ -1725,7 +1853,11 @@ class AsteriskVoiceSession:
                     self.tts_tasks = []
 
                 self.set_state('idle')
+                should_end_call = (not is_greeting) and detect_end_call_intent(full_response, transcript)
+                full_response, _ = strip_end_call_tag(full_response)
                 self.messages.append({'role': 'assistant', 'content': full_response})
+                if should_end_call and not self.barge_in_event.is_set() and self.generation_id == current_gen:
+                    self._schedule_graceful_hangup()
                 elapsed = int((time.time() - pipeline_start) * 1000)
                 logger.info(f'[Pipeline] COMPLETED {pipeline_type.upper()} in {elapsed}ms for call {self.call_uuid}')
 
@@ -1820,6 +1952,7 @@ class AsteriskVoiceSession:
                 utterance_end_ms=voice_cfg.STT_UTTERANCE_END_MS,
             ):
                 if event_type == EVT_SPEECH_STARTED:
+                    self._cancel_pending_hangup()
                     if self.turn_commit_task and not self.turn_commit_task.done():
                         self.turn_commit_task.cancel()
                         self.turn_commit_task = None
@@ -1848,6 +1981,7 @@ class AsteriskVoiceSession:
                         continue
 
                     logger.info(f"[STT] Event {event_type}: '{transcript}' (speaking={self.is_speaking()}, greeting_active={self.greeting_active})")
+                    self._cancel_pending_hangup()
                     if not self.is_speaking():
                         self._arm_silence_watchdog()
 
@@ -2084,6 +2218,7 @@ class AsteriskVoiceSession:
         Shutdown hooks clearing active connections and background pipeline tasks.
         """
         logger.info(f'[AsteriskVoiceSession] Performing cleanup for call {self.call_uuid}')
+        self._cancel_pending_hangup()
         self._disarm_silence_watchdog()
         if self.stt_task and not self.stt_task.done():
             self.stt_task.cancel()
@@ -2243,7 +2378,8 @@ class AsteriskAudioSocketServer:
             if call_uuid:
                 self.active_connections.pop(call_uuid, None)
                 from app.services.call_session_manager import call_session_manager
-                call_session_manager.end_call(call_uuid, 'hangup')
+                end_reason = getattr(session, '_end_call_reason', None) or 'hangup' if 'session' in locals() and session else 'hangup'
+                call_session_manager.end_call(call_uuid, end_reason)
                 call_session_manager.cleanup_call(call_uuid)
                 diagnostics.record_session_end(call_uuid, "call_ended")
             try:

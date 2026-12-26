@@ -796,6 +796,49 @@ async def test_barge_in_distinguishes_delayed_stt_via_2s_rms_window(caplog, monk
     ), f"Expected delayed_stt=True with peak_rms_2000ms=1850, got: {[r.message for r in caplog.records]}"
 
 
+@pytest.mark.asyncio
+async def test_end_call_intent_graceful_hangup_and_cancel_on_speech():
+    from unittest.mock import MagicMock
+    from app.services.asterisk_audiosocket import (
+        AsteriskVoiceSession,
+        detect_end_call_intent,
+        strip_end_call_tag,
+    )
+
+    clean, had_tag = strip_end_call_tag("Thank you, goodbye! [END_CALL]")
+    assert had_tag is True
+    assert clean == "Thank you, goodbye!"
+
+    assert detect_end_call_intent("Thank you, goodbye! [END_CALL]", "ok") is True
+    assert detect_end_call_intent("Have a great day, goodbye!", "ok bye") is True
+    # Mid-call thanks must NOT trigger hangup
+    assert detect_end_call_intent("Thank you for calling!", "hello") is False
+    assert detect_end_call_intent("Ji bataiye kaise madad karoon?", "haan website") is False
+
+    writer = MagicMock()
+    session = AsteriskVoiceSession(
+        call_uuid="00000000-0000-0000-0000-000000000047",
+        reader=MagicMock(),
+        writer=writer,
+        context={},
+    )
+
+    # 1. Cancel pending hangup when caller resumes speaking -> writer NOT closed
+    session._schedule_graceful_hangup(grace_s=0.08)
+    await asyncio.sleep(0.02)
+    session._cancel_pending_hangup()
+    await asyncio.sleep(0.10)
+    writer.close.assert_not_called()
+
+    # 2. Grace period expires silently -> writer closed with agent_goodbye reason
+    session._schedule_graceful_hangup(grace_s=0.05)
+    await asyncio.sleep(0.10)
+    writer.close.assert_called_once()
+    assert session._end_call_reason == "agent_goodbye"
+    assert session.diag.session_cleanup_reason == "agent_goodbye"
+
+
+
 
 
 

@@ -404,3 +404,52 @@ async def test_end_call_releases_reservation_off_event_loop():
 
     assert len(release_tids) == 1
     assert release_tids[0] != main_tid
+
+
+def test_call_usage_converts_stt_audio_seconds_to_stt_minutes():
+    from datetime import datetime, timezone, timedelta
+    from unittest.mock import MagicMock, patch
+    from app.services.call_session_manager import CallSessionManager
+
+    csm = CallSessionManager()
+    started = (datetime.now(timezone.utc) - timedelta(seconds=90)).isoformat()
+    csm.active_calls["uuid-stt-min"] = {
+        "call_uuid": "uuid-stt-min",
+        "workspace_id": "ws-1",
+        "agent_id": "ag-1",
+        "status": "in_progress",
+        "started_at": started,
+        "direction": "inbound",
+    }
+
+    mock_db = MagicMock()
+    captured = {}
+
+    def _capture_upsert(payload, on_conflict=None):
+        captured["payload"] = payload
+        return MagicMock()
+
+    mock_db.table.return_value.upsert.side_effect = _capture_upsert
+
+    with patch("app.services.call_session_manager.get_supabase_client", return_value=mock_db), \
+         patch("app.services.call_admission_control.release_call_reservation"), \
+         patch("app.services.cost_calculator.calculate_provider_costs", return_value={
+             "duration_seconds": 90,
+             "stt_audio_seconds": 90.0,
+             "stt_cost_inr": 0.1,
+             "llm_input_tokens": 100,
+             "llm_output_tokens": 50,
+             "llm_cost_inr": 0.05,
+             "tts_characters": 200,
+             "tts_cost_inr": 0.2,
+             "telephony_cost_inr": 0.5,
+             "total_cost_inr": 0.85,
+             "credits_used": 0.85,
+         }):
+        async def _run():
+            csm.end_call("uuid-stt-min", "normal_clearing")
+            await asyncio.sleep(0.1)
+        asyncio.run(_run())
+
+    assert "stt_audio_seconds" not in captured["payload"]
+    assert captured["payload"]["stt_minutes"] == 1.5

@@ -391,11 +391,16 @@ class VoiceSession:
                     base += "\n\nOVERRIDE: You are a female Indian voice assistant. Use female Hinglish grammar rules: 'sakti hoon', 'gayi', 'leti hoon', 'deti hoon'. Do NOT use male phrases."
 
         # Strict prompt instructions based on the selected language
+        anti_repeat_rule = (
+            "Never repeat a question you already asked or re-ask details (such as the user's name, "
+            "business, or requirement) already given or asked in the conversation history; always move the conversation forward. "
+        )
         if is_hindi:
             voice_prefix = (
                 "You are a real-time voice assistant. You MUST answer in short, natural Hindi (Devanagari script). "
                 "Do NOT use Roman Hinglish. Speak and reply using clean, conversational Hindi. "
                 "Maximum response length: 1–2 sentences. Avoid long explanations. "
+                + anti_repeat_rule +
                 "Keep replies brief, direct, and conversational."
             )
         else:
@@ -403,6 +408,7 @@ class VoiceSession:
                 "You are a real-time voice assistant. You MUST answer in short Hinglish. "
                 "Maximum response length: 1–2 sentences. Avoid long explanations. "
                 "Use natural spoken language. Never generate paragraphs for voice calls. "
+                + anti_repeat_rule +
                 "Keep replies brief, direct, and conversational."
             )
 
@@ -515,7 +521,8 @@ class VoiceSession:
             
             compressed_history = [{"role": "user", "content": prompt_instruction}]
         else:
-            compressed_history = self.messages[-10:]
+            history_limit = max(10, int(getattr(settings, "max_message_history_size", 50) or 50))
+            compressed_history = self.messages[-history_limit:]
 
         tracker.mark(LLM_REQUEST_STARTED)
 
@@ -523,6 +530,7 @@ class VoiceSession:
         token_buffer = ""
         first_token_marked = False
         full_response = ""
+        assistant_appended = False
 
         # Map to hold audio queues for each parallel TTS chunk index
         chunk_queues: dict[int, asyncio.Queue[bytes | None]] = {}
@@ -801,7 +809,9 @@ class VoiceSession:
 
             stream_finished_event.set()
             logger.info(f"[LLM_COMPLETED] Finished LLM generation. Response: '{full_response}'")
-            self.messages.append({"role": "assistant", "content": full_response})
+            if full_response.strip():
+                self.messages.append({"role": "assistant", "content": full_response})
+                assistant_appended = True
             if self.call_db_id and assistant_seq:
                 try:
                     from datetime import datetime, timezone
@@ -836,6 +846,9 @@ class VoiceSession:
 
         except asyncio.CancelledError:
             logger.info("[TTS_STREAM_STOPPED] LLM/TTS pipeline cancelled (barge-in or session end)")
+            if not assistant_appended and full_response.strip():
+                self.messages.append({"role": "assistant", "content": full_response})
+                assistant_appended = True
             playback_task.cancel()
         except Exception as exc:
             logger.error("[ERROR_WITH_STACK_TRACE] LLM/TTS pipeline error: %s", exc, exc_info=True)
@@ -1021,9 +1034,11 @@ async def voice_websocket(ws: WebSocket):
                     # Backup trigger if speech_final didn't fire
                     if (latest_speech_final_transcript
                             and not voice_cfg.ENABLE_EARLY_EOT_LLM):
+                        transcript_to_run = latest_speech_final_transcript
+                        latest_speech_final_transcript = ""
                         await session.cancel_llm_tts()
                         session.llm_tts_task = asyncio.create_task(
-                            session.run_llm_tts_pipeline(latest_speech_final_transcript)
+                            session.run_llm_tts_pipeline(transcript_to_run)
                         )
 
                 elif event_type == EVT_ERROR:

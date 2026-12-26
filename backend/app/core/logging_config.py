@@ -344,16 +344,17 @@ def setup_logging(log_level: str = "DEBUG", log_file: Optional[str] = None):
     # Convert string level to logging level
     numeric_level = getattr(logging, log_level.upper(), logging.INFO)
     
-    # Create formatters
+    # Create formatters with millisecond timestamps
+    timestamp_datefmt = "%Y-%m-%d %H:%M:%S"
     detailed_format = (
-        "%(asctime)s | %(levelname)-8s | %(name)s:%(lineno)d | %(message)s"
+        "%(asctime)s.%(msecs)03d | %(levelname)-8s | %(name)s:%(lineno)d | %(message)s"
     )
-    simple_format = "%(levelname)-8s | %(message)s"
+    simple_format = "%(asctime)s.%(msecs)03d | %(levelname)-8s | %(message)s"
     
     # Console handler (simple format)
     console_handler = logging.StreamHandler(sys.stdout)
     console_handler.setLevel(numeric_level)
-    console_formatter = logging.Formatter(simple_format)
+    console_formatter = logging.Formatter(simple_format, datefmt=timestamp_datefmt)
     console_handler.setFormatter(console_formatter)
     
     # File handler (detailed format)
@@ -365,7 +366,7 @@ def setup_logging(log_level: str = "DEBUG", log_file: Optional[str] = None):
             backupCount=10
         )
         file_handler.setLevel(logging.DEBUG)  # Always log debug to file
-        file_formatter = logging.Formatter(detailed_format)
+        file_formatter = logging.Formatter(detailed_format, datefmt=timestamp_datefmt)
         file_handler.setFormatter(file_formatter)
     
     # Configure root logger

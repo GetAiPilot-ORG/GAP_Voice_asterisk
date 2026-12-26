@@ -453,3 +453,108 @@ def test_call_usage_converts_stt_audio_seconds_to_stt_minutes():
 
     assert "stt_audio_seconds" not in captured["payload"]
     assert captured["payload"]["stt_minutes"] == 1.5
+
+
+def test_tts_sanitizer_preserves_leading_numbers():
+    from app.utils.tts_sanitizer import sanitize_text_for_tts
+
+    assert sanitize_text_for_tts("20 minutes ka free demo milta hai.") == "20 minutes ka free demo milta hai."
+    assert sanitize_text_for_tts("10,000 rupees plan") == "10,000 rupees plan"
+    assert sanitize_text_for_tts("1. Website\n2. Ads\n- SEO") == "Website Ads SEO"
+
+
+def test_first_chunk_timeout_does_not_split_bata_sakti_ho():
+    from app.services.asterisk_audiosocket import pop_first_chunk_on_timeout, pop_ready_speech_chunk
+
+    # Simulate timeout firing right when "sakti" is buffered before "ho?" arrives
+    words = "Kya aap mujhe website ke baare mein bata sakti".split()
+    assert pop_first_chunk_on_timeout(words, force=False) is None
+    assert words[-1] == "sakti"
+
+    # Once "ho?" arrives, the complete sentence releases together
+    words.append("ho?")
+    assert pop_ready_speech_chunk(words, is_first=True) == "Kya aap mujhe website ke baare mein bata sakti ho?"
+    assert words == []
+
+
+@pytest.mark.asyncio
+async def test_silence_watchdog_warns_with_turn_state_and_disarms(caplog):
+    import logging
+    from unittest.mock import MagicMock
+    from app.services.asterisk_audiosocket import AsteriskVoiceSession
+
+    session = AsteriskVoiceSession(
+        call_uuid="00000000-0000-0000-0000-000000000042",
+        reader=MagicMock(),
+        writer=MagicMock(),
+        context={},
+    )
+    session._silence_timeout_s = 0.05
+    session.turn_state = "POSSIBLE_END"
+    session.accumulated_transcript = "haan batao"
+
+    with caplog.at_level(logging.WARNING):
+        session._arm_silence_watchdog()
+        await asyncio.sleep(0.12)
+
+    assert any(
+        "[SILENCE]" in rec.message and "turn_state=POSSIBLE_END" in rec.message
+        for rec in caplog.records
+    ), f"Expected SILENCE warning, got: {[r.message for r in caplog.records]}"
+
+    # Disarming before timeout prevents a warning
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        session._arm_silence_watchdog()
+        session._disarm_silence_watchdog()
+        await asyncio.sleep(0.10)
+
+    assert not any("[SILENCE]" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_safety_net_final_does_not_inherit_stale_commit_delay_ms(caplog):
+    import json
+    import logging
+    import time
+    from unittest.mock import AsyncMock, MagicMock
+    from app.services.asterisk_audiosocket import AsteriskVoiceSession
+
+    writer = MagicMock()
+    writer.is_closing.return_value = False
+    writer.write = MagicMock()
+    writer.drain = AsyncMock()
+
+    session = AsteriskVoiceSession(
+        call_uuid="00000000-0000-0000-0000-000000000043",
+        reader=MagicMock(),
+        writer=writer,
+        context={},
+    )
+
+    async def _fake_llm_stream(*args, **kwargs):
+        yield "Ok."
+
+    session.llm_service.generate_stream = _fake_llm_stream
+    session._synthesize_to_pcm_8k = AsyncMock(return_value=b"\x01\x00" * 160)
+
+    # Simulate Turn 1 having set t_speech_final ~15s ago, and Turn 2 committing via safety_net_final
+    session.t_speech_final = time.time() - 15.0
+    session.t_speech_final_mono = 0.0
+    session.t_commit_mono = time.monotonic()
+    session.last_commit_path = "safety_net_final"
+
+    with caplog.at_level(logging.INFO):
+        await session.run_llm_tts_pipeline("haan")
+
+    latency_records = [
+        json.loads(r.message.split("[LatencyTurn] ", 1)[1])
+        for r in caplog.records
+        if "[LatencyTurn] " in r.message
+    ]
+    assert len(latency_records) == 1
+    assert latency_records[0]["commit_path"] == "safety_net_final"
+    assert latency_records[0]["commit_delay_ms"] == 0
+    assert session.t_speech_final == 0.0
+
+

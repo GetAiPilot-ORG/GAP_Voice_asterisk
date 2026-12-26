@@ -558,3 +558,85 @@ async def test_safety_net_final_does_not_inherit_stale_commit_delay_ms(caplog):
     assert session.t_speech_final == 0.0
 
 
+@pytest.mark.asyncio
+async def test_long_conversation_retains_full_history_and_anti_repeat_rule():
+    from unittest.mock import AsyncMock, MagicMock
+    from app.services.asterisk_audiosocket import AsteriskVoiceSession
+
+    writer = MagicMock()
+    writer.is_closing.return_value = False
+    writer.write = MagicMock()
+    writer.drain = AsyncMock()
+
+    session = AsteriskVoiceSession(
+        call_uuid="00000000-0000-0000-0000-000000000044",
+        reader=MagicMock(),
+        writer=writer,
+        context={"agent_config": {"language": "hi-IN", "system_prompt": "Ask caller name once."}},
+    )
+
+    # Seed 12 prior messages (6 turns) where name was given in turn 1
+    for i in range(6):
+        session.messages.append({"role": "user", "content": f"Mera naam Rahul hai (turn {i})" if i == 0 else f"Followup {i}"})
+        session.messages.append({"role": "assistant", "content": f"Ji Rahul, reply {i}"})
+
+    captured = {}
+
+    async def _fake_llm_stream(system_prompt, messages, **kwargs):
+        captured["system_prompt"] = system_prompt
+        captured["messages"] = list(messages)
+        yield "Ji Rahul, aage batayein."
+
+    session.llm_service.generate_stream = _fake_llm_stream
+    session._synthesize_to_pcm_8k = AsyncMock(return_value=b"\x01\x00" * 160)
+
+    await session.run_llm_tts_pipeline("Details batao")
+
+    assert "Never repeat a question you already asked" in captured["system_prompt"]
+    assert any("Mera naam Rahul hai" in m["content"] for m in captured["messages"])
+
+
+@pytest.mark.asyncio
+async def test_barge_in_speech_final_clears_accumulator_preventing_duplicate_commit(monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock
+    from app.services.asterisk_audiosocket import AsteriskVoiceSession
+    from app.services.stt_service import EVT_SPEECH_FINAL, EVT_UTTERANCE_END
+
+    writer = MagicMock()
+    writer.is_closing.return_value = False
+    writer.write = MagicMock()
+    writer.drain = AsyncMock()
+
+    session = AsteriskVoiceSession(
+        call_uuid="00000000-0000-0000-0000-000000000045",
+        reader=MagicMock(),
+        writer=writer,
+        context={"agent_config": {"language": "hi-IN"}},
+    )
+    session.set_state("speaking")
+    session.speaking_started_at = 0.0
+    session.last_audio_energy = 15000.0
+
+    committed_texts = []
+
+    async def _fake_pipeline(text, is_greeting=False):
+        committed_texts.append(text)
+
+    session.run_llm_tts_pipeline = _fake_pipeline
+    session.cancel_llm_tts = AsyncMock()
+
+    async def _fake_stream_live(*args, **kwargs):
+        yield EVT_SPEECH_FINAL, {"transcript": "Mera naam Aman hai", "is_final": True, "speech_final": True}
+        await asyncio.sleep(0.01)
+        yield EVT_UTTERANCE_END, {"last_word_end": 1.0}
+
+    monkeypatch.setattr("app.services.stt_service.STTService.stream_live", _fake_stream_live)
+
+    await session.stt_loop()
+    await asyncio.sleep(0.02)
+
+    assert committed_texts == ["Mera naam Aman hai"]
+    assert session.accumulated_transcript == ""
+
+
+

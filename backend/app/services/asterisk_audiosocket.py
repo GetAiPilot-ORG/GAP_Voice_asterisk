@@ -576,11 +576,16 @@ class AsteriskVoiceSession:
                     base += "\n\nOVERRIDE: You are a female Indian voice assistant. Use female Hinglish grammar rules: 'sakti hoon', 'gayi', 'leti hoon', 'deti hoon'. Do NOT use male phrases."
 
         # Strict phone/voice rules: maximum 20 words per reply, first sentence under 12 words
+        anti_repeat_rule = (
+            "Never repeat a question you already asked or re-ask details (such as the caller's name, "
+            "business, or requirement) already given or asked in the conversation history; always move the conversation forward. "
+        )
         if is_hindi:
             voice_prefix = (
                 "You are a real-time voice assistant on a phone call. You MUST speak in natural, conversational Hinglish "
                 "(everyday spoken Hindi mixed with common English words like website, ads, plan, price, demo, call — NOT pure/formal Hindi). "
                 "Maximum 20 words per reply. First sentence under 12 words. One idea per reply. "
+                + anti_repeat_rule +
                 "Never read lists or full price tables unless the caller asks; summarize and offer details. "
                 "Keep replies brief, direct, and conversational."
             )
@@ -588,6 +593,7 @@ class AsteriskVoiceSession:
             voice_prefix = (
                 "You are a real-time voice assistant on a phone call. You MUST answer in short Hinglish. "
                 "Maximum 20 words per reply. First sentence under 12 words. One idea per reply. "
+                + anti_repeat_rule +
                 "Never read lists or full price tables unless the caller asks; summarize and offer details. "
                 "Use natural spoken language. Never generate paragraphs for voice calls. "
                 "Keep replies brief, direct, and conversational."
@@ -1124,7 +1130,8 @@ class AsteriskVoiceSession:
             compressed_history = [{'role': 'user', 'content': prompt_instruction}]
             logger.info(f'[Pipeline] Greeting prompt language: {language}')
         else:
-            compressed_history = self.messages[-10:]
+            history_limit = max(10, int(getattr(settings, 'max_message_history_size', 50) or 50))
+            compressed_history = self.messages[-history_limit:]
 
         # --- If diagnostic beep mode is ON, bypass TTS entirely ---
         if settings.asterisk_test_beep_on_connect:
@@ -1206,8 +1213,9 @@ class AsteriskVoiceSession:
         model = self.config.get('model') or voice_cfg.OPENAI_VOICE_MODEL
         logger.info(f'[Pipeline] OpenAI request -> model={model}, max_tokens={voice_cfg.OPENAI_MAX_OUTPUT_TOKENS}')
 
+        assistant_appended = False
+        full_response = ''
         try:
-            full_response = ''
             first_token_logged = False
             llm_first_token_time = None
 
@@ -1322,7 +1330,9 @@ class AsteriskVoiceSession:
                     )
 
                 self.set_state('idle')
-                self.messages.append({'role': 'assistant', 'content': full_response})
+                if full_response.strip():
+                    self.messages.append({'role': 'assistant', 'content': full_response})
+                    assistant_appended = True
                 elapsed = int((time.time() - pipeline_start) * 1000)
                 logger.info(f'[Pipeline] COMPLETED {pipeline_type.upper()} in {elapsed}ms for call {self.call_uuid}')
 
@@ -1705,7 +1715,9 @@ class AsteriskVoiceSession:
                     self.tts_tasks = []
 
                 self.set_state('idle')
-                self.messages.append({'role': 'assistant', 'content': full_response})
+                if full_response.strip():
+                    self.messages.append({'role': 'assistant', 'content': full_response})
+                    assistant_appended = True
                 elapsed = int((time.time() - pipeline_start) * 1000)
                 logger.info(f'[Pipeline] COMPLETED {pipeline_type.upper()} in {elapsed}ms for call {self.call_uuid}')
 
@@ -1769,6 +1781,9 @@ class AsteriskVoiceSession:
 
         except asyncio.CancelledError:
             logger.info(f'[Pipeline] Cancelled ({pipeline_type}) for call {self.call_uuid}')
+            if not assistant_appended and full_response.strip():
+                self.messages.append({'role': 'assistant', 'content': full_response})
+                assistant_appended = True
         except Exception as e:
             logger.error(
                 f'[Pipeline] EXCEPTION in {pipeline_type} for call {self.call_uuid}: '
@@ -1863,17 +1878,26 @@ class AsteriskVoiceSession:
                             )
                             self.barge_in_event.set()
                             await self.cancel_llm_tts()
-                            if event_type in (EVT_SPEECH_FINAL, EVT_FINAL):
+                            if self.turn_commit_task and not self.turn_commit_task.done():
+                                self.turn_commit_task.cancel()
+                                self.turn_commit_task = None
+                            if event_type == EVT_SPEECH_FINAL:
                                 logger.info(f'[Barge-In] Final speech turn during interruption: "{transcript}"')
-                                if event_type == EVT_SPEECH_FINAL:
-                                    self.t_speech_final = time.time()
-                                    self.t_speech_final_mono = time.monotonic()
+                                self.t_speech_final = time.time()
+                                self.t_speech_final_mono = time.monotonic()
                                 self.t_commit_mono = time.monotonic()
                                 self.last_commit_path = "barge_in_final"
-                                self.accumulated_transcript = clean_text
+                                self.accumulated_transcript = ""
+                                self.first_final_time = 0.0
                                 self.llm_tts_task = asyncio.create_task(
                                     self.run_llm_tts_pipeline(clean_text)
                                 )
+                            elif event_type == EVT_FINAL:
+                                logger.info(f'[Barge-In] Interim-final speech during interruption, scheduling safety-net commit: "{transcript}"')
+                                self.accumulated_transcript = clean_text
+                                self.first_final_time = time.time()
+                                safety_wait = voice_cfg.TURN_COMMIT_SAFETY_NET_MS / 1000.0
+                                self._schedule_commit(safety_wait, commit_path="barge_in_final")
                         continue
 
                     # 2. TURN DETECTION STATE MACHINE (When bot is listening / idle)

@@ -879,6 +879,46 @@ async def test_graceful_hangup_speech_started_pauses_and_rearms_while_real_words
         assert any("reason=caller_speech:interim:'ek minute ruko'" in r.message for r in caplog.records)
 
 
+@pytest.mark.asyncio
+async def test_turnsm_complete_speech_final_past_hard_cap_is_not_labelled_hard_cap(monkeypatch):
+    import time
+    from unittest.mock import MagicMock
+    from app.services import asterisk_audiosocket as mod
+    from app.services.stt_service import EVT_FINAL, EVT_SPEECH_FINAL
+
+    monkeypatch.setattr(mod.voice_cfg, "TURN_COMMIT_HARD_CAP_S", 0.05)
+
+    committed = []
+
+    class FakeSTTService:
+        def __init__(self, api_key: str = ""):
+            pass
+
+        async def stream_live(self, **kwargs):
+            yield EVT_FINAL, {"transcript": "mujhe apni company ke liye"}
+            await asyncio.sleep(0.08)
+            yield EVT_SPEECH_FINAL, {"transcript": "ek website banwani hai"}
+            await asyncio.sleep(0.05)
+
+    monkeypatch.setattr(mod, "STTService", FakeSTTService)
+
+    session = mod.AsteriskVoiceSession(
+        call_uuid="00000000-0000-0000-0000-000000000049",
+        reader=MagicMock(),
+        writer=MagicMock(),
+        context={},
+    )
+
+    async def fake_pipeline(text: str, is_greeting: bool = False):
+        committed.append((text, session.last_commit_path))
+
+    session.run_llm_tts_pipeline = fake_pipeline
+
+    await session.stt_loop()
+    assert committed == [("mujhe apni company ke liye ek website banwani hai", "speech_final")]
+
+
+
 
 @pytest.mark.asyncio
 async def test_streaming_response_audio_updates_media_diagnostics():

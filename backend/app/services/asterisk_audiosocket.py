@@ -2182,19 +2182,24 @@ class AsteriskVoiceSession:
 
                         # Hard cap: max TURN_COMMIT_HARD_CAP_S wait after first final
                         hard_cap_s = voice_cfg.TURN_COMMIT_HARD_CAP_S
-                        if time.time() - self.first_final_time >= hard_cap_s:
-                            logger.info(f"[TurnSM] Hard cap ({hard_cap_s:.1f}s) reached since first final -> immediate commit")
-                            self._schedule_commit(0.0, commit_path="hard_cap_1_0s")
-                        elif event_type == EVT_SPEECH_FINAL:
+                        hard_cap_hit = (time.time() - self.first_final_time) >= hard_cap_s
+                        if event_type == EVT_SPEECH_FINAL:
                             acc_words = self.accumulated_transcript.split()
                             last_w = acc_words[-1].lower() if acc_words else ""
                             if last_w in self.TRAILING_CONNECTORS:
-                                wait_s = voice_cfg.TURN_COMMIT_CONNECTOR_WAIT_MS / 1000.0
-                                logger.info(f"[TurnSM] Trailing connector '{last_w}' on SPEECH_FINAL, pausing {int(wait_s*1000)}ms")
-                                self._schedule_commit(wait_s, commit_path="speech_final_connector")
+                                if hard_cap_hit:
+                                    logger.info(f"[TurnSM] Hard cap ({hard_cap_s:.1f}s) reached on trailing connector '{last_w}' -> immediate commit")
+                                    self._schedule_commit(0.0, commit_path="hard_cap_1_0s")
+                                else:
+                                    wait_s = voice_cfg.TURN_COMMIT_CONNECTOR_WAIT_MS / 1000.0
+                                    logger.info(f"[TurnSM] Trailing connector '{last_w}' on SPEECH_FINAL, pausing {int(wait_s*1000)}ms")
+                                    self._schedule_commit(wait_s, commit_path="speech_final_connector")
                             else:
                                 logger.info("[TurnSM] SPEECH_FINAL on complete utterance -> immediate commit")
                                 self._schedule_commit(0.0, commit_path="speech_final")
+                        elif hard_cap_hit:
+                            logger.info(f"[TurnSM] Hard cap ({hard_cap_s:.1f}s) reached since first final -> immediate commit")
+                            self._schedule_commit(0.0, commit_path="hard_cap_1_0s")
                         elif event_type == EVT_FINAL:
                             completion, _ = self._evaluate_turn_completion(transcript)
                             if completion == "complete":

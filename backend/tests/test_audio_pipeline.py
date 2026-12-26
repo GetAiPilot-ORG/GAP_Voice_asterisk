@@ -453,3 +453,11 @@ def test_call_usage_converts_stt_audio_seconds_to_stt_minutes():
 
     assert "stt_audio_seconds" not in captured["payload"]
     assert captured["payload"]["stt_minutes"] == 1.5
+
+
+def test_tts_sanitizer_preserves_leading_numbers():
+    from app.utils.tts_sanitizer import sanitize_text_for_tts
+
+    assert sanitize_text_for_tts("20 minutes ka free demo milta hai.") == "20 minutes ka free demo milta hai."
+    assert sanitize_text_for_tts("10,000 rupees plan") == "10,000 rupees plan"
+    assert sanitize_text_for_tts("1. Website\n2. Ads\n- SEO") == "Website Ads SEO"

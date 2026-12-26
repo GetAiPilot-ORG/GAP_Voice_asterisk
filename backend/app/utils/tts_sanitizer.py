@@ -19,8 +19,8 @@ _CURRENCY_REPLACEMENTS = [
 # Markdown formatting characters
 _MARKDOWN_PATTERN = re.compile(r'[*_#~`\[\]()]')
 
-# Bullet points at line start or following punctuation
-_BULLET_PATTERN = re.compile(r'(^|[\n\r])\s*[-*•\d+.]\s*')
+# Bullet points at line start (e.g. "- item", "* item", "1. item") without stripping leading numbers like "20 minutes"
+_BULLET_PATTERN = re.compile(r'(^|[\n\r])\s*(?:[-*•]|\d+\.)\s+')
 
 # URLs
 _URL_PATTERN = re.compile(r'https?://\S+|www\.\S+')

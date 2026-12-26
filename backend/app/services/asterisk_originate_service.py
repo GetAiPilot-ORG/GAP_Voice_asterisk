@@ -3,6 +3,7 @@ import shutil
 import tempfile
 import asyncio
 import logging
+import time
 from typing import Optional, Dict, Any
 from pydantic import BaseModel
 
@@ -56,6 +57,34 @@ class AsteriskOriginateService:
         return headers
 
     @classmethod
+    async def _read_ami_response(
+        cls,
+        reader: asyncio.StreamReader,
+        action_id: str,
+        timeout: float = 10.0,
+    ) -> Dict[str, str]:
+        """
+        Reads AMI frames until the Response matching action_id arrives, ignoring async Event frames.
+        Raises asyncio.TimeoutError if the deadline expires before a matching Response arrives.
+        """
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise asyncio.TimeoutError(f"Timed out waiting for AMI Response (ActionID={action_id})")
+            block = await cls._read_ami_block(reader, timeout=remaining)
+            if not block:
+                raise RuntimeError(f"AMI connection closed before Response (ActionID={action_id})")
+            if "response" in block:
+                resp_action_id = block.get("actionid")
+                if resp_action_id is None or resp_action_id == action_id:
+                    return block
+                logger.debug(f"[AMI Originate] Ignoring mismatched ActionID response: {resp_action_id}")
+                continue
+            # Ignore unsolicited async events (e.g., Event: FullyBooted)
+            logger.debug(f"[AMI Originate] Ignoring async AMI event: {block.get('event')}")
+
+    @classmethod
     async def originate_via_ami(
         cls,
         dial_number: str,
@@ -91,8 +120,10 @@ class AsteriskOriginateService:
             logger.debug(f"[AMI Originate] Banner received: {banner.decode(errors='ignore').strip()}")
 
             # 3. Authenticate with AMI
+            login_action_id = f"login-{call_uuid}"
             login_cmd = (
                 f"Action: Login\r\n"
+                f"ActionID: {login_action_id}\r\n"
                 f"Username: {settings.asterisk_ami_user}\r\n"
                 f"Secret: {settings.asterisk_ami_secret}\r\n"
                 f"\r\n"
@@ -100,15 +131,17 @@ class AsteriskOriginateService:
             writer.write(login_cmd.encode("utf-8"))
             await writer.drain()
 
-            login_resp = await cls._read_ami_block(reader, timeout=timeout)
+            login_resp = await cls._read_ami_response(reader, action_id=login_action_id, timeout=timeout)
             if login_resp.get("response", "").lower() != "success":
                 err_msg = login_resp.get("message", "AMI Authentication Failed")
                 raise RuntimeError(f"AMI Login rejected: {err_msg}")
 
             # 4. Transmit Originate Action
             # Injects verified PAI and RPID headers directly on the newly created PJSIP channel
+            orig_action_id = f"orig-{call_uuid}"
             orig_cmd = (
                 f"Action: Originate\r\n"
+                f"ActionID: {orig_action_id}\r\n"
                 f"Channel: {channel}\r\n"
                 f"Context: {context}\r\n"
                 f"Exten: {call_uuid}\r\n"
@@ -123,7 +156,7 @@ class AsteriskOriginateService:
             writer.write(orig_cmd.encode("utf-8"))
             await writer.drain()
 
-            orig_resp = await cls._read_ami_block(reader, timeout=timeout)
+            orig_resp = await cls._read_ami_response(reader, action_id=orig_action_id, timeout=timeout)
             resp_status = orig_resp.get("response", "").lower()
             if resp_status != "success":
                 err_msg = orig_resp.get("message", f"AMI Originate rejected: {orig_resp}")
